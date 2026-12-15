@@ -1,0 +1,18 @@
+# Benchmark reproduction
+
+Run in the workspace root with the model and sample prepared. The Python benchmark dependencies are development-only.
+
+```sh
+python -m pip install scipy soundfile psutil sherpa-onnx==2.0.4
+python tools/bench/fixtures.py
+cargo build --release --locked
+```
+
+The INT8 reference is the [k2-fsa 2024-07-17 release](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2). Verify the archive SHA-256 f6b2a72ebcb1ac7a764d4cfccd886e6bcb2a95c4657c2199d0ba95ed4b9ea71a. Extract model.int8.onnx and tokens.txt into scratch/. The ONNX SHA-256 is c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51.
+
+```sh
+python tools/bench/suite.py
+python tools/bench/report.py
+```
+
+The suite calls a fresh CLI process per combination. Windows samples peak working set every 50 ms. Linux samples current RSS and keeps the maximum. The CLI reports allocator statistics where supported. WDDM counters are sampled in a separate run to avoid distorting timing. See [Vulkan](../../docs/performance/VULKAN.md).

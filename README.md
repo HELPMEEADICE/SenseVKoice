@@ -1,0 +1,74 @@
+# SenseVKoice
+
+[简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Accuracy](docs/ACCURACY.md) · [Benchmarks](docs/BENCHMARK.md)
+
+Offline SenseVoice Small inference in Rust. VK stands for Vulkan. One Burn model runs on WGPU Vulkan or Flex CPU. A loaded recognizer keeps all 70 encoder blocks resident across calls. There is no network request, Python runtime, CUDA, PyTorch or ONNX Runtime on the native inference path.
+
+## Build and prepare weights
+
+Use recent stable Rust with a native linker. A Vulkan driver is needed for GPU execution. On Windows use Visual Studio C++ Build Tools with Rust MSVC, or a matching MinGW-w64 toolchain. This checkout was exercised with MSYS2 UCRT64. Build from the repository root.
+
+```sh
+cargo build --release --locked
+```
+
+Review the [upstream model license](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE). In a separate Python 3.11+ conversion environment with curl available, run the following once. The sample is optional. The downloader checks the SHA-256 of each pinned upstream file and preserves mismatched existing files.
+
+```sh
+python -m pip install torch numpy sentencepiece safetensors soundfile
+python tools/download.py --sample
+python tools/convert/convert.py models/sensevoice-small
+```
+
+To deploy offline, copy the executable and three files from models/sensevoice-small into the destination model directory. The files are model.safetensors, am.mvn and tokens.txt. Pass --model-dir to override the default. Use PCM16 or float32 WAV, with channels averaged before recognition.
+
+## CLI
+
+```sh
+target/release/sensevkoice devices --json
+target/release/sensevkoice info
+target/release/sensevkoice transcribe models/sensevoice-small/zh.wav
+target/release/sensevkoice transcribe test.wav --backend vulkan --device 0 --precision fp16 --language auto --json
+target/release/sensevkoice transcribe test.wav --backend cpu --threads 4 --no-itn
+target/release/sensevkoice benchmark --input test.wav --warmup 5 --iterations 30 --all-devices --json
+```
+
+Device indices follow WGPU enumeration. A unique case-insensitive name substring such as NVIDIA also works. Auto prefers a discrete GPU, then integrated, then CPU. Explicit GPU requests fail on startup errors unless --cpu-fallback is given. Unsupported FP16 falls back to FP32. Inspect the actual backend, device and precision in JSON. Use auto, zh, en, ja, ko or yue. Long files are segmented in memory. No streaming input or trained VAD is included.
+
+## Rust
+
+Use a path dependency on crates/sensevkoice. The [runnable example](crates/sensevkoice/examples/recognize.rs) also shows the configuration builder.
+
+```rust
+use sensevkoice::{Recognizer, RecognizerConfig};
+fn main() -> anyhow::Result<()> {
+    let engine = Recognizer::new(RecognizerConfig::default())?;
+    let result = engine.transcribe_file("test.wav")?;
+    println!("{} ({:?})", result.text, result.inference_time);
+    Ok(())
+}
+```
+
+For normalized mono samples call engine.transcribe_pcm(&samples, 16000). For signed 16-bit samples use transcribe_i16. Use list_devices() for inventory. The model is shared safely and calls serialize per recognizer. On Windows GNU, **also apply the final link flag in [build.rs](build.rs) to your host binary** to retain CubeCL registration tables. See [decisions](docs/DECISIONS.md).
+
+## Optional bindings
+
+Run `cargo build --release -p sensevkoice-c -p sensevkoice-python`. The [C header](bindings/c/sensevkoice.h) defines a one-shot API. Each call creates an engine. Free the returned JSON string with svk_free. The Python module supports reuse. Copy sensevkoice_py.dll to sensevkoice_py.pyd on Windows or libsensevkoice_py.so to sensevkoice_py.so on Linux in your Python import path.
+
+```python
+import json, sensevkoice_py
+engine = sensevkoice_py.Engine("models/sensevoice-small")
+print(json.loads(engine.transcribe("test.wav"))["text"])
+```
+
+## Validation
+
+```sh
+cargo fmt --all --check
+cargo check --workspace
+cargo clippy --workspace --all-targets
+cargo test --workspace
+cargo test --release -p sensevkoice --test real -- --ignored
+```
+
+The last test needs the converted model and sample. See [audio tests](docs/audio/README.md), [numerical comparisons](docs/model/README.md) and [Vulkan details](docs/performance/VULKAN.md). SenseVKoice is licensed under the [GNU General Public License v3.0 only](LICENSE) (`GPL-3.0-only`). Copyright © 2026 SenseVKoice contributors. Weights and audio are separate upstream assets. See [attribution](docs/DECISIONS.md).

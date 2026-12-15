@@ -1,0 +1,9 @@
+/target/
+/models/
+/scratch/
+.venv/
+__pycache__/
+*.wav
+*.pt
+*.safetensors
+*.onnx

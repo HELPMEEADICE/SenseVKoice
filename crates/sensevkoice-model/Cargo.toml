@@ -1,0 +1,16 @@
+[package]
+name = "sensevkoice-model"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sensevkoice-core.workspace = true
+burn.workspace = true
+safetensors = "0.8"
+serde_json.workspace = true
+
+[dev-dependencies]
+burn = { workspace = true, features = ["flex"] }
+sensevkoice-backend = { path = "../sensevkoice-backend" }

@@ -1,0 +1,9 @@
+[package]
+name = "sensevkoice-decoder"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sensevkoice-core.workspace = true

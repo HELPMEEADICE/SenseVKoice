@@ -1,0 +1,78 @@
+{
+  "different_token_runs": 0,
+  "first": {
+    "audio_duration_ms": 10000.0,
+    "backend": "vulkan",
+    "decoding_ms": 0.0201,
+    "device": "Intel(R) RaptorLake-S Mobile Graphics Controller",
+    "emotion": "NEUTRAL",
+    "events": [
+      "Speech"
+    ],
+    "fallback_reason": null,
+    "inference_ms": 2485.1926,
+    "language": "yue",
+    "precision": "fp32",
+    "preprocessing_ms": 2.4467,
+    "real_time_factor": 0.24876655,
+    "text": "开放时间早上九点至下午五点开放时间早上九点至下午。",
+    "tokens": [
+      24888,
+      25004,
+      24993,
+      25016,
+      12227,
+      13072,
+      13161,
+      18926,
+      13153,
+      9931,
+      9991,
+      14487,
+      16535,
+      9932,
+      10686,
+      10019,
+      14487,
+      12227,
+      13072,
+      13161,
+      18926,
+      13153,
+      9931,
+      9991,
+      14487,
+      16535,
+      9932,
+      10686,
+      9729
+    ],
+    "total_ms": 2487.6655
+  },
+  "inference": {
+    "mean_ms": 2157.5962166666664,
+    "p50_ms": 2154.2837,
+    "p95_ms": 2191.0977,
+    "p99_ms": 2200.8684
+  },
+  "iterations": 30,
+  "memory_pool": {
+    "bytes_in_use": 935964464,
+    "bytes_padding": 1616,
+    "bytes_reserved": 1214869760
+  },
+  "model_load_ms": 1015.8893,
+  "real_time_factor": 0.21618449533333334,
+  "requested_precision": "fp32",
+  "shader_init_ms": null,
+  "speed_x": 4.625678629071466,
+  "threads": 4,
+  "total": {
+    "mean_ms": 2161.8449533333333,
+    "p50_ms": 2158.8052000000002,
+    "p95_ms": 2193.6722999999997,
+    "p99_ms": 2203.2056
+  },
+  "warmup": 5,
+  "sampled_peak_rss_bytes": 1375182848
+}

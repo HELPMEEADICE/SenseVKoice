@@ -1,0 +1,78 @@
+{
+  "different_token_runs": 0,
+  "first": {
+    "audio_duration_ms": 10000.0,
+    "backend": "vulkan",
+    "decoding_ms": 0.0147,
+    "device": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "emotion": "NEUTRAL",
+    "events": [
+      "Speech"
+    ],
+    "fallback_reason": null,
+    "inference_ms": 598.0399,
+    "language": "yue",
+    "precision": "fp32",
+    "preprocessing_ms": 2.7625,
+    "real_time_factor": 0.06008225,
+    "text": "开放时间早上九点至下午五点开放时间早上九点至下午。",
+    "tokens": [
+      24888,
+      25004,
+      24993,
+      25016,
+      12227,
+      13072,
+      13161,
+      18926,
+      13153,
+      9931,
+      9991,
+      14487,
+      16535,
+      9932,
+      10686,
+      10019,
+      14487,
+      12227,
+      13072,
+      13161,
+      18926,
+      13153,
+      9931,
+      9991,
+      14487,
+      16535,
+      9932,
+      10686,
+      9729
+    ],
+    "total_ms": 600.8225
+  },
+  "inference": {
+    "mean_ms": 141.93893666666665,
+    "p50_ms": 140.84720000000002,
+    "p95_ms": 158.95319999999998,
+    "p99_ms": 159.9512
+  },
+  "iterations": 30,
+  "memory_pool": {
+    "bytes_in_use": 935964464,
+    "bytes_padding": 1616,
+    "bytes_reserved": 1214869760
+  },
+  "model_load_ms": 1376.2934,
+  "real_time_factor": 0.014497756666666663,
+  "requested_precision": "fp32",
+  "shader_init_ms": null,
+  "speed_x": 68.97618872988858,
+  "threads": 4,
+  "total": {
+    "mean_ms": 144.97756666666663,
+    "p50_ms": 143.8518,
+    "p95_ms": 162.46949999999998,
+    "p99_ms": 164.213
+  },
+  "warmup": 5,
+  "sampled_peak_rss_bytes": 283955200
+}

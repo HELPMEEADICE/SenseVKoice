@@ -1,0 +1,20 @@
+[package]
+build = "../../build.rs"
+name = "sensevkoice"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+burn = { workspace = true, features = ["flex", "vulkan"] }
+sensevkoice-core.workspace = true
+sensevkoice-model = { path = "../sensevkoice-model" }
+sensevkoice-backend = { path = "../sensevkoice-backend" }
+sensevkoice-audio = { path = "../sensevkoice-audio" }
+sensevkoice-decoder = { path = "../sensevkoice-decoder" }
+serde.workspace = true
+rayon = "1"
+
+# Enable SIMD and Rayon only on Flex, keeping the rest of Burn minimal.
+burn-flex = "=0.22.0"

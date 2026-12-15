@@ -1,0 +1,15 @@
+[package]
+name = "sensevkoice-backend"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sensevkoice-core.workspace = true
+serde.workspace = true
+burn = { workspace = true, features = ["vulkan", "fusion"] }
+pollster = "0.4"
+
+[dev-dependencies]
+serde_json.workspace = true

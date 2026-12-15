@@ -1,0 +1,63 @@
+{
+  "different_token_runs": 0,
+  "first": {
+    "audio_duration_ms": 5000.0,
+    "backend": "cpu",
+    "decoding_ms": 0.0171,
+    "device": "Burn Flex",
+    "emotion": "NEUTRAL",
+    "events": [
+      "Speech"
+    ],
+    "fallback_reason": null,
+    "inference_ms": 410.2006,
+    "language": "zh",
+    "precision": "fp32",
+    "preprocessing_ms": 1.3359,
+    "real_time_factor": 0.08231994,
+    "text": "开饭时间早上9点至下午5点。",
+    "tokens": [
+      24884,
+      25004,
+      24993,
+      25016,
+      12227,
+      19359,
+      13161,
+      18926,
+      13153,
+      9931,
+      9699,
+      14487,
+      16535,
+      9932,
+      10686,
+      9695,
+      14487,
+      9729
+    ],
+    "total_ms": 411.5997
+  },
+  "inference": {
+    "mean_ms": 495.3453466666666,
+    "p50_ms": 583.767,
+    "p95_ms": 613.3956000000001,
+    "p99_ms": 614.606
+  },
+  "iterations": 30,
+  "memory_pool": null,
+  "model_load_ms": 502.58329999999995,
+  "real_time_factor": 0.09949441533333336,
+  "requested_precision": "fp32",
+  "shader_init_ms": null,
+  "speed_x": 10.05081538144355,
+  "threads": 4,
+  "total": {
+    "mean_ms": 497.47207666666674,
+    "p50_ms": 586.4205999999999,
+    "p95_ms": 616.1959,
+    "p99_ms": 617.4053
+  },
+  "warmup": 5,
+  "sampled_peak_rss_bytes": 999006208
+}

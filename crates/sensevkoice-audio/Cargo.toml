@@ -1,0 +1,11 @@
+[package]
+name = "sensevkoice-audio"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sensevkoice-core.workspace = true
+hound = "3.5.1"
+rustfft = "6.4"

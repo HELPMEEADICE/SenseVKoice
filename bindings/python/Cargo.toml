@@ -1,0 +1,16 @@
+[package]
+build = "../../build.rs"
+name = "sensevkoice-python"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[lib]
+name = "sensevkoice_py"
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+sensevkoice = { path = "../../crates/sensevkoice" }
+serde_json.workspace = true
+pyo3 = { version = "0.27", features = ["abi3-py311", "extension-module", "generate-import-lib"] }

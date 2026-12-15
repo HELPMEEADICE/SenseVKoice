@@ -1,0 +1,16 @@
+[package]
+build = "../../build.rs"
+name = "sensevkoice-cli"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sensevkoice = { path = "../sensevkoice" }
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "sensevkoice"
+path = "src/main.rs"
