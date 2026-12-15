@@ -13,3 +13,7 @@
 SenseVKoice source is licensed under [GPL-3.0-only](../LICENSE). Upstream [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) and [FunASR](https://github.com/modelscope/FunASR) source are MIT. [Burn](https://github.com/tracel-ai/burn) and [wgpu](https://github.com/gfx-rs/wgpu) provide MIT/Apache-2.0 options. [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) is Apache-2.0 and used for comparison only. See individual dependencies for their terms.
 
 SenseVoiceSmall by FunAudioLLM / Alibaba Group is governed separately by the [FunASR model license](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) referenced by its model card. Preserve the model name, author and source attribution when using or distributing derivatives. Review the upstream terms before use. No upstream checkpoint, derivative weights or speech clips are included in Git.
+
+## Intel INT8 投影保持显式启用
+
+选用 GPU 逐输出通道权重打包与逐帧动态激活量化。CTC 保留填充列并在归约时排除。保留早期层、注意力异常层和 TP 过渡层的浮点路径。筛选数据有限，无法推断其他语料上的准确率，策略和实测见[第四轮](performance/ROUND4.md)。

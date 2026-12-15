@@ -42,3 +42,7 @@ Windows x86-64，Core i9-14900HX，Intel RaptorLake-S Mobile 核显与 NVIDIA RT
 [各组原始 JSON](performance/results) 含模型加载、首次数据、端到端分位、精度与设备。Burn 推理计时从送入特征到取回帧 ID，包含实际 GPU 等待，FP16 还会检查 logits 是否有限。Sherpa 推理计时为 decode_stream，包含其内部特征提取和解码。总耗时更适合跨框架比较。Sherpa 通过独立 Python 进程运行，采用目标进程自身记录的 peak_rss。外部 sampled_peak_rss_bytes 对虚拟环境启动器的采样可能低估其子进程占用。Rust CLI 使用每 50 ms 查询的 Windows 峰值工作集。
 
 [复现步骤](../tools/bench/README.md) 使用公开 Sherpa-ONNX 2.0.4 CPU INT8 和本地转换的官方权重。本机未找到旧 svbench，未混用历史数据。
+
+## Intel 混合 INT8
+
+[第四轮](performance/ROUND4.md)提供同机交替结果、每次耗时及内存报告。

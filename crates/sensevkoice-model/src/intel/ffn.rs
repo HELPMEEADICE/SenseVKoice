@@ -1,13 +1,13 @@
 //! Row-major FP16 projection for Intel subgroups with at least eight lanes.
 //! One subgroup broadcasts eight A rows without shared buffers or barriers.
-//! Bind A at its exact size. N and K must be multiples of 64 and 8 respectively.
+//! Bind A at its exact size. N and K must be multiples of 64 and 16 respectively.
 pub fn grid(m: usize, n: usize) -> (u32, u32, u32) {
     (n.div_ceil(64) as u32, m.div_ceil(8) as u32, 1)
 }
 /// The expansion projection uses two interleaved sums to reduce rounding
 /// drift before ReLU. Bias and the final merge are always evaluated in FP32.
 pub fn shader(k: usize, n: usize, relu: bool) -> String {
-    debug_assert!(k.is_multiple_of(8) && n.is_multiple_of(64));
+    debug_assert!(k.is_multiple_of(16) && n.is_multiple_of(64));
     let sums = if relu { 2 } else { 1 };
     let mut s = format!(
         r#"
@@ -34,8 +34,8 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(subgroup_invocation_id)
             s += &format!("    var acc{grp}_{r}=V(0.0h);\n");
         }
     }
-    s += "    for(var h=0u;h<K;h+=2u){\n";
-    for u in 0..2 {
+    s += "    for(var h=0u;h<K;h+=4u){\n";
+    for u in 0..4 {
         s += &format!("        {{\n        let value=a[offset+h+{u}u];\n");
         for r in 0..8 {
             s += &format!("        let a{r}=subgroupBroadcast(value,{r}u);\n");

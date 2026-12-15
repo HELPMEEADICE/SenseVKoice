@@ -7,7 +7,7 @@ const WIDTH: usize = VOCAB + 1;
 const GROUPS: usize = WIDTH.div_ceil(256);
 pub(crate) struct Projection {
     setup: WgpuSetup,
-    weights: [Buffer; 2],
+    weights: quant::Projection,
     norm: [Buffer; 2],
     half: bool,
     cache: Mutex<Cache>,
@@ -21,6 +21,7 @@ struct ProjectionPlan {
     rows: usize,
     // Keep the binding identity. Equal frame counts can refer to different
     // encoder buffers after a diagnostic pass or a plan replacement.
+    quant_bytes: u64,
     hidden: Option<Buffer>,
     ids: Option<Buffer>,
     input: Buffer,
@@ -30,7 +31,7 @@ struct ProjectionPlan {
     ops: Vec<Dispatch>,
 }
 impl Projection {
-    pub(crate) fn load(r: &Reader<'_>, setup: &WgpuSetup, half: bool) -> Result<Self> {
+    pub(crate) fn load(r: &Reader<'_>, setup: &WgpuSetup, half: bool, int8: bool) -> Result<Self> {
         let weight = |key: &str, shape: &[usize]| -> Result<Buffer> {
             let (raw, dtype) = r.raw(key, shape)?;
             let bytes = if half { 2 } else { 4 };
@@ -83,6 +84,15 @@ impl Projection {
                     usage: U::STORAGE,
                 }))
         };
+        let weights = if int8 {
+            let [w, b] = weights;
+            quant::Projection::quantize(w, WIDTH, b, setup, &mut HashMap::new())?
+        } else {
+            quant::Projection {
+                pair: weights,
+                scales: None,
+            }
+        };
         let norm = [
             param("encoder.tp_norm.weight")?,
             param("encoder.tp_norm.bias")?,
@@ -98,7 +108,9 @@ impl Projection {
     }
     pub(crate) fn bytes(&self) -> u64 {
         self.weights
+            .pair
             .iter()
+            .chain(self.weights.scales.iter())
             .chain(&self.norm)
             .map(Buffer::size)
             .sum::<u64>()
@@ -108,7 +120,8 @@ impl Projection {
                 .ok()
                 .and_then(|c| {
                     c.plan.as_ref().map(|p| {
-                        p.input.size()
+                        p.quant_bytes
+                            + p.input.size()
                             + p.logits.size()
                             + p.top.size()
                             + p.staging.size()
@@ -162,13 +175,21 @@ impl Projection {
         if let Some(x) = hidden {
             b.norm(x, &self.norm, &input, self.half, (rows as u32, 1, 1))?;
         }
-        b.linear(
+        let tmp = self.weights.scales.as_ref().map(|_| {
+            let narrow = alloc(rows * 512, U::STORAGE);
+            quant::Scratch {
+                wide: narrow.clone(),
+                narrow,
+                scales: alloc(rows * 4, U::STORAGE),
+            }
+        });
+        b.projection(
             &input,
             &self.weights,
             &logits,
             (rows, 512, WIDTH),
             self.half,
-            false,
+            tmp.as_ref(),
         )?;
         if let Some(output) = &ids {
             b.kernel(
@@ -185,6 +206,9 @@ impl Projection {
             )?;
         }
         Ok(ProjectionPlan {
+            quant_bytes: tmp
+                .as_ref()
+                .map_or(0, |x| x.narrow.size() + x.scales.size()),
             hidden: hidden.cloned(),
             ids,
             rows,

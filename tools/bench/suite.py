@@ -11,6 +11,8 @@ configs = [('cpu',['--backend','cpu','--threads','4'])]
 for d in devices:
     for dtype in ['fp32','fp16'] if d['fp16'] else ['fp32']:
         configs.append((f"gpu{d['index']}-{dtype}",['--backend','vulkan','--device',str(d['index']),'--precision',dtype]))
+    if d['vendor_id']==0x8086 and d['fp16'] and d['subgroups']:
+        configs.append((f"gpu{d['index']}-mixed",['--backend','vulkan','--device',str(d['index']),'--precision','fp16','--intel-int8']))
 configs.extend([('sherpa4',None),('sherpa8',None)])
 for (name,opts),sec in itertools.product(configs,(5,10)):
     key = f'{name}-{sec}'

@@ -54,6 +54,9 @@ struct Options {
     device: Option<String>,
     #[arg(long,default_value="fp32",value_parser=["fp16","fp32"])]
     precision: String,
+    /// Enable mixed INT8 projections on Intel Vulkan with --precision fp16.
+    #[arg(long)]
+    intel_int8: bool,
     #[arg(long, default_value = "auto")]
     language: String,
     #[arg(long, default_value_t = 4)]
@@ -87,6 +90,7 @@ impl Options {
             .model_dir(dir)
             .language(language)
             .itn(!self.no_itn)
+            .intel_int8(self.intel_int8)
             .threads(self.threads)
             .device(device)
             .precision(if self.precision == "fp16" {
@@ -101,14 +105,17 @@ impl Options {
             .build()
     }
 }
-fn stats(mut times: Vec<f64>) -> Value {
+fn stats(series: &[f64]) -> Value {
+    let mut times = series.to_vec();
     times.sort_by(f64::total_cmp);
     let q = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
     json!({
         "mean_ms": times.iter().sum::<f64>()/times.len() as f64,
         "p50_ms": q(50),
         "p95_ms": q(95),
-        "p99_ms": q(99)
+        "p99_ms": q(99),
+        "max_ms": q(100),
+        "p95_minus_p50_ms": q(95)-q(50)
     })
 }
 fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> Result<Value> {
@@ -123,8 +130,10 @@ fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> R
     for _ in 0..warmup {
         run()?;
     }
-    let mut totals = Vec::new();
-    let mut inference = Vec::new();
+    let mut totals = Vec::with_capacity(n);
+    let mut inference = Vec::with_capacity(n);
+    let mut preprocessing = Vec::with_capacity(n);
+    let mut decoding = Vec::with_capacity(n);
     let mut changed = 0;
     for _ in 0..n {
         let x = run()?;
@@ -135,6 +144,8 @@ fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> R
         if x.tokens != first.tokens {
             changed += 1;
         }
+        preprocessing.push(x.preprocessing_ms);
+        decoding.push(x.decoding_ms);
         totals.push(x.total_ms);
         inference.push(x.inference_ms);
     }
@@ -147,8 +158,14 @@ fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> R
         "warmup": warmup,
         "iterations": n,
         "first": first,
-        "inference": stats(inference),
-        "total": stats(totals),
+        "inference": stats(&inference),
+        "total": stats(&totals),
+        "samples_ms": {
+            "inference": inference,
+            "total": totals,
+            "preprocessing": preprocessing,
+            "decoding": decoding
+        },
         "real_time_factor": rtf,
         "speed_x": 1./rtf,
         "different_token_runs": changed,
@@ -178,6 +195,9 @@ fn main() -> Result<()> {
                     "{} {} {:?} | {:.2} ms | RTF {:.4}",
                     t.backend, t.device, t.precision, t.total_ms, t.real_time_factor
                 );
+                if t.int8_projections {
+                    eprintln!("Intel mixed INT8 projections");
+                }
                 if let Some(e) = t.fallback_reason {
                     eprintln!("Fallback: {e}");
                 }
@@ -195,6 +215,9 @@ fn main() -> Result<()> {
             let input = input.unwrap_or_else(|| dir.join("zh.wav"));
             let mut c = options.config(dir)?;
             if all_devices {
+                if c.intel_int8 {
+                    bail!("--intel-int8 requires a single Intel device");
+                }
                 let mut configs = vec![(Device::Cpu, Precision::Fp32)];
                 for a in list_devices()? {
                     configs.push((Device::Vulkan(a.index), Precision::Fp32));
@@ -225,5 +248,18 @@ fn main() -> Result<()> {
 }
 #[test]
 fn nearest_rank() {
-    assert_eq!(stats(vec![3., 1., 2.])["p50_ms"], 2.);
+    assert_eq!(stats(&[3., 1., 2.])["p50_ms"], 2.);
+}
+
+#[test]
+fn timing_series_preserves_order_and_tail() {
+    let times: Vec<_> = (1..=30).rev().map(f64::from).collect();
+    let report = stats(&times);
+    assert_eq!(times[0], 30.);
+    assert_eq!(report["p50_ms"], 15.);
+    assert_eq!(report["p95_ms"], 29.);
+    assert_eq!(report["p95_minus_p50_ms"], 14.);
+    assert_eq!(report["max_ms"], 30.);
+    assert_eq!(report["p99_ms"], 30.);
+    assert_eq!(stats(&[9.])["p95_minus_p50_ms"], 0.);
 }

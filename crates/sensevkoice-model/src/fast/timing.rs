@@ -74,17 +74,27 @@ impl Encoder {
             "ffn_down",
             "residual",
         ];
-        ensure!(
-            plan.ops.len() == 70 * names.len() + 1,
-            "unexpected encoder plan"
-        );
-        let split = 50 * names.len();
-        for (i, pair) in view.as_chunks::<16>().0.iter().enumerate() {
-            let key = if i == split {
-                "after_norm"
-            } else {
-                names[(i - usize::from(i > split)) % names.len()]
-            };
+        let mut labels = Vec::new();
+        for (idx, b) in self.layers.iter().enumerate() {
+            if idx == 50 {
+                labels.push("after_norm");
+            }
+            for name in names {
+                let q = match name {
+                    "qkv" => Some(&b.qkv),
+                    "output" => Some(&b.out),
+                    "ffn_up_relu" => Some(&b.up),
+                    "ffn_down" => Some(&b.down),
+                    _ => None,
+                };
+                if q.is_some_and(|p| p.scales.is_some()) {
+                    labels.push("quantize");
+                }
+                labels.push(name);
+            }
+        }
+        ensure!(plan.ops.len() == labels.len(), "unexpected encoder plan");
+        for (key, pair) in labels.into_iter().zip(view.as_chunks::<16>().0) {
             let begin = u64::from_le_bytes(pair[..8].try_into()?);
             let end = u64::from_le_bytes(pair[8..].try_into()?);
             *totals.entry(key).or_default() +=

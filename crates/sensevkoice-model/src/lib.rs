@@ -219,21 +219,36 @@ fn condition(language: Language, itn: bool) -> [usize; 4] {
 }
 
 fn encode_positions(x: &mut [f32]) {
-    let scale = 512f32.sqrt();
-    let step = -(10000f32.ln() / 279.);
-    for (t, row) in x.as_chunks_mut::<INPUT>().0.iter_mut().enumerate() {
+    // Cache the common prefix across recognizers. Longer sequences retain
+    // the original calculation without keeping unbounded per-length state.
+    static PREFIX: [std::sync::OnceLock<[f32; INPUT]>; 256] =
+        [const { std::sync::OnceLock::new() }; 256];
+    fn position(t: usize) -> [f32; INPUT] {
+        let mut pos = [0.; INPUT];
+        let step = -(10000f32.ln() / 279.);
         for i in 0..280 {
             let angle = (t + 1) as f32 * (i as f32 * step).exp();
-            let (s, c) = angle.sin_cos();
-            row[i] = row[i] * scale + s;
-            row[i + 280] = row[i + 280] * scale + c;
+            (pos[i], pos[i + 280]) = angle.sin_cos();
+        }
+        pos
+    }
+    for (t, row) in x.as_chunks_mut::<INPUT>().0.iter_mut().enumerate() {
+        let extra;
+        let pos = if let Some(pos) = PREFIX.get(t) {
+            pos.get_or_init(|| position(t))
+        } else {
+            extra = position(t);
+            &extra
+        };
+        for (v, p) in row.iter_mut().zip(pos) {
+            *v = *v * 512f32.sqrt() + p;
         }
     }
 }
 
 impl Model {
     pub fn load(dir: &Path, device: &Device, precision: Precision) -> Result<Self> {
-        Self::load_inner(dir, device, precision, None)
+        Self::load_inner(dir, device, precision, None, false)
     }
     pub fn load_wgpu(
         dir: &Path,
@@ -241,7 +256,15 @@ impl Model {
         precision: Precision,
         setup: &burn::tensor::wgpu::WgpuSetup,
     ) -> Result<Self> {
-        Self::load_inner(dir, device, precision, Some(setup))
+        Self::load_inner(dir, device, precision, Some(setup), false)
+    }
+    /// Opt in to Intel mixed INT8 projections with FP16 activations.
+    pub fn load_intel_int8(
+        dir: &Path,
+        device: &Device,
+        setup: &burn::tensor::wgpu::WgpuSetup,
+    ) -> Result<Self> {
+        Self::load_inner(dir, device, Precision::Fp16, Some(setup), true)
     }
     /// Replay the current encoder plan with GPU timestamps, returning cumulative milliseconds.
     pub fn profile_encoder(&self) -> Result<std::collections::BTreeMap<&'static str, f64>> {
@@ -262,6 +285,7 @@ impl Model {
         device: &Device,
         precision: Precision,
         setup: Option<&burn::tensor::wgpu::WgpuSetup>,
+        int8: bool,
     ) -> Result<Self> {
         let half = dir.join("model.fp16.safetensors");
         let packed = setup.is_some() && precision == Precision::Fp16 && half.is_file();
@@ -315,7 +339,7 @@ impl Model {
         };
 
         let fast = setup
-            .map(|s| fast::Encoder::load(&r, s, precision == Precision::Fp16))
+            .map(|s| fast::Encoder::load(&r, s, precision == Precision::Fp16, int8))
             .transpose()?;
         let mut blocks = Vec::new();
         if fast.is_none() {
@@ -337,6 +361,7 @@ impl Model {
                         &r,
                         setup,
                         precision == Precision::Fp16,
+                        int8,
                     )?))
                 }
                 _ => Head::Burn(Box::new(r.linear("ctc.ctc_lo", 512, VOCAB)?)),
@@ -368,6 +393,9 @@ impl Model {
     /// Whether Intel subgroup projections accumulate in half precision.
     pub fn subgroup_fp16(&self) -> bool {
         self.fast.as_ref().is_some_and(|f| f.subgroup)
+    }
+    pub fn int8_projections(&self) -> bool {
+        self.fast.as_ref().is_some_and(|f| f.int8)
     }
     /// Normal prediction reads only the final frame IDs on this path.
     pub fn resident(&self) -> bool {

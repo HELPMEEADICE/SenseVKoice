@@ -57,3 +57,24 @@ fn vulkan_plan_reuse() -> anyhow::Result<()> {
     }
     Ok(())
 }
+#[test]
+#[ignore = "requires Intel Vulkan FP16 subgroups, converted weights and zh.wav"]
+fn intel_mixed_projection_parity() -> anyhow::Result<()> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/sensevoice-small");
+    let config = RecognizerConfig::builder()
+        .model_dir(&dir)
+        .device(Device::Named("Intel".into()))
+        .precision(Precision::Fp16)
+        .cpu_fallback(false);
+    let reference = Recognizer::new(config.clone())?.transcribe_file(dir.join("zh.wav"))?;
+    assert!(!reference.int8_projections);
+    let r = Recognizer::new(config.intel_int8(true))?;
+    for n in [400, 16000] {
+        let t = r.transcribe_pcm(&vec![0.; n], 16000)?;
+        assert!(t.int8_projections && t.resident && t.subgroup_fp16);
+        let result = r.transcribe_file(dir.join("zh.wav"))?;
+        assert_eq!(result.tokens, reference.tokens);
+        assert_eq!(result.backend, "vulkan");
+    }
+    Ok(())
+}

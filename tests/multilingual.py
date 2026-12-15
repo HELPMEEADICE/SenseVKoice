@@ -8,6 +8,7 @@ import soundfile as sf
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--device',required=True)
+parser.add_argument('--intel-int8',action='store_true')
 args = parser.parse_args()
 samples = {
     'zh': '0e64de19e4ff9a02e682955c9112f32d2317cfdbb5bc2f3504664044c993f195',
@@ -31,7 +32,7 @@ for lang,sha in samples.items():
     for mode in ['auto',lang]:
         cmd=['target/release/sensevkoice','transcribe',str(wav),'--json','--language',mode]
         cpu=json.loads(subprocess.check_output(cmd+['--backend','cpu']))
-        gpu=json.loads(subprocess.check_output(cmd+['--backend','vulkan','--device',args.device,'--precision','fp16']))
+        gpu=json.loads(subprocess.check_output(cmd+['--backend','vulkan','--device',args.device,'--precision','fp16']+(['--intel-int8'] if args.intel_int8 else [])))
         if not gpu['text'] or gpu['backend']!='vulkan' or gpu['precision']!='fp16':
             raise RuntimeError(gpu)
         print(json.dumps(dict(clip=lang,mode=mode,detected=gpu['language'],cpu=cpu['text'],gpu=gpu['text'],

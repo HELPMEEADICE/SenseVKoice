@@ -23,6 +23,8 @@ pub struct RecognizerConfig {
     pub language: Language,
     pub itn: bool,
     pub cpu_fallback: bool,
+    /// Opt in to mixed INT8 projections on Intel FP16 Vulkan.
+    pub intel_int8: bool,
     pub threads: usize,
     pub segment_seconds: usize,
 }
@@ -35,6 +37,7 @@ impl Default for RecognizerConfig {
             language: Language::Auto,
             itn: true,
             cpu_fallback: true,
+            intel_int8: false,
             threads: 4,
             segment_seconds: 30,
         }
@@ -60,9 +63,14 @@ impl RecognizerConfig {
     setter!(precision, Precision);
     setter!(language, Language);
     setter!(cpu_fallback, bool);
+    setter!(intel_int8, bool);
     setter!(itn, bool);
     setter!(threads, usize);
     pub fn build(self) -> Result<Self> {
+        ensure!(
+            !self.intel_int8 || (self.precision == Precision::Fp16 && self.device != Device::Cpu),
+            "Intel INT8 requires Vulkan and FP16"
+        );
         ensure!((1..=256).contains(&self.threads), "threads must be 1..256");
         ensure!(
             (1..=60).contains(&self.segment_seconds),
@@ -87,6 +95,7 @@ pub struct Transcript {
     /// True when only final frame IDs cross back to the CPU per segment.
     pub resident: bool,
     pub subgroup_fp16: bool,
+    pub int8_projections: bool,
     pub encoder: &'static str,
     pub backend: &'static str,
     pub device: String,
@@ -136,7 +145,13 @@ impl Session {
     }
     fn gpu(c: &RecognizerConfig) -> Result<Self> {
         let gpu = sensevkoice_backend::open(&c.device, c.precision)?;
-        let model = if std::env::var_os("SVK_BURN_ONLY").is_some() {
+        let model = if c.intel_int8 {
+            ensure!(
+                gpu.precision == Precision::Fp16 && std::env::var_os("SVK_BURN_ONLY").is_none(),
+                "Intel INT8 requires native FP16 kernels"
+            );
+            Model::load_intel_int8(&c.model_dir, &gpu.device, &gpu.setup)?
+        } else if std::env::var_os("SVK_BURN_ONLY").is_some() {
             Model::load(&c.model_dir, &gpu.device, gpu.precision)?
         } else {
             Model::load_wgpu(&c.model_dir, &gpu.device, gpu.precision, &gpu.setup)?
@@ -290,6 +305,7 @@ impl Recognizer {
             real_time_factor: total_ms / audio_duration_ms,
             resident: session.model.resident(),
             subgroup_fp16: session.model.subgroup_fp16(),
+            int8_projections: session.model.int8_projections(),
             encoder: if session.model.encoder_bytes() > 0 {
                 "wgsl"
             } else {
@@ -310,6 +326,20 @@ mod tests {
     fn configuration() {
         fn shared<T: Send + Sync>() {}
         shared::<Recognizer>();
+        assert!(
+            RecognizerConfig::builder()
+                .intel_int8(true)
+                .build()
+                .is_err()
+        );
+        assert!(
+            RecognizerConfig::builder()
+                .intel_int8(true)
+                .precision(Precision::Fp16)
+                .device(Device::Cpu)
+                .build()
+                .is_err()
+        );
         assert!(RecognizerConfig::builder().threads(0).build().is_err());
         assert!(Recognizer::new(RecognizerConfig::builder().model_dir("missing-dir")).is_err());
     }

@@ -19,7 +19,11 @@ fn main() -> Result<()> {
     let device = gpu.device;
     let fused = std::env::var_os("SVK_BURN_ONLY").is_none();
     let model = if fused {
-        Model::load_wgpu(Path::new(&args[1]), &device, gpu.precision, &gpu.setup)?
+        if std::env::var_os("SVK_PROFILE_INT8").is_some() {
+            Model::load_intel_int8(Path::new(&args[1]), &device, &gpu.setup)?
+        } else {
+            Model::load_wgpu(Path::new(&args[1]), &device, gpu.precision, &gpu.setup)?
+        }
     } else {
         Model::load(Path::new(&args[1]), &device, gpu.precision)?
     };

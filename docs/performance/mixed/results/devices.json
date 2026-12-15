@@ -1,0 +1,36 @@
+[
+  {
+    "backend": "Vulkan",
+    "device_id": 42888,
+    "driver": "Intel Corporation",
+    "driver_info": "101.7095",
+    "fp16": true,
+    "index": 0,
+    "kind": "IntegratedGpu",
+    "max_buffer_bytes": 4294901760,
+    "max_storage_binding_bytes": 1073741820,
+    "max_workgroup_invocations": 1024,
+    "name": "Intel(R) RaptorLake-S Mobile Graphics Controller",
+    "pci_bus": "",
+    "subgroups": true,
+    "timestamps": true,
+    "vendor_id": 32902
+  },
+  {
+    "backend": "Vulkan",
+    "device_id": 11289,
+    "driver": "NVIDIA",
+    "driver_info": "621.47",
+    "fp16": true,
+    "index": 1,
+    "kind": "DiscreteGpu",
+    "max_buffer_bytes": 4294967295,
+    "max_storage_binding_bytes": 2147483644,
+    "max_workgroup_invocations": 1024,
+    "name": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "pci_bus": "0000:01:00.0",
+    "subgroups": true,
+    "timestamps": true,
+    "vendor_id": 4318
+  }
+]

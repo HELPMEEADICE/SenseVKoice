@@ -12,6 +12,7 @@ parser.add_argument('--device', default='NVIDIA')
 parser.add_argument('--precision', default='fp16')
 parser.add_argument('--input', default='scratch/5.wav')
 parser.add_argument('--pairs', type=int, default=3)
+parser.add_argument('--intel-int8',action='store_true')
 args = parser.parse_args()
 with args.output.open('x',encoding='utf-8') as stream:
     for pair in range(args.pairs):
@@ -20,8 +21,10 @@ with args.output.open('x',encoding='utf-8') as stream:
             cmd = [exe,'benchmark','--backend','vulkan','--device',args.device,
                    '--precision',args.precision,'--input',args.input,'--warmup','5',
                    '--iterations','30','--json']
+            if args.intel_int8 and label=="after": cmd.append("--intel-int8")
             data = json.loads(subprocess.check_output(cmd))
-            first = data['first']
+            first = data["first"]
+            if args.intel_int8 and label=="after" and not first["int8_projections"]: raise RuntimeError(first)
             if first['precision'] != args.precision or first['backend'] != 'vulkan':
                 raise RuntimeError(first)
             print(pair,label,data['model_load_ms'],first['inference_ms'],data['inference'],flush=True)

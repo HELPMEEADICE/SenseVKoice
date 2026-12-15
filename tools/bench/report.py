@@ -17,7 +17,7 @@ def values(path):
     elif first['backend']=='cpu':
         label='Flex FP32 '+str(data['threads'])+'T'
     else:
-        label=first['device'].split('(')[0].split()[0]+' '+first['precision'].upper()
+        label=first['device'].split('(')[0].split()[0]+' '+first['precision'].upper() + (' + INT8' if first.get('int8_projections') else '')
     return [label, int(first['audio_duration_ms']/1000),data['model_load_ms'],first['inference_ms'],
         infer['mean_ms'],infer['p50_ms'],infer['p95_ms'],infer['p99_ms'], data['total']['mean_ms'],
         f"{data['real_time_factor']:.4f}",data['speed_x'],(data.get('peak_rss') or data['sampled_peak_rss_bytes'])/2**20,

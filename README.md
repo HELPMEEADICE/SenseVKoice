@@ -78,3 +78,7 @@ cargo test --release -p sensevkoice --test real -- --ignored
 ```
 
 The last test needs the converted model and sample. See [audio tests](docs/audio/README.md), [numerical comparisons](docs/model/README.md) and [Vulkan details](docs/performance/VULKAN.md). SenseVKoice is licensed under the [GNU General Public License v3.0 only](LICENSE) (`GPL-3.0-only`). Copyright © 2026 SenseVKoice contributors. Weights and audio are separate upstream assets. See [attribution](docs/DECISIONS.md).
+
+## Intel mixed INT8
+
+Use `--device Intel --precision fp16 --intel-int8` with `transcribe` or `benchmark`, or `.precision(Precision::Fp16).intel_int8(true)` on the Rust builder. The recognizer packs the existing weights on the GPU at load time. This opt-in path requires Intel Vulkan FP16 and subgroups. Quantization can change predictions. JSON reports base floating precision and a separate `int8_projections` flag for the active model. See [alternating benchmarks and accuracy](docs/performance/ROUND4.md).

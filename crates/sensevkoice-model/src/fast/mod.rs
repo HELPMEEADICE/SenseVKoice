@@ -12,20 +12,23 @@ use std::{collections::HashMap, sync::Mutex};
 use w::util::DeviceExt;
 use w::{Buffer, BufferUsages as U};
 pub(crate) mod ctc;
+#[path = "../intel/dot8.rs"]
+mod dot8;
 #[path = "../intel/ffn.rs"]
 mod ffn;
 #[path = "../intel/matmul.rs"]
 mod matmul;
+mod quant;
 mod timing;
 
 struct Weights {
     norm1: [Buffer; 2],
-    qkv: [Buffer; 2],
-    out: [Buffer; 2],
+    qkv: quant::Projection,
+    out: quant::Projection,
     taps: Buffer,
     norm2: [Buffer; 2],
-    up: [Buffer; 2],
-    down: [Buffer; 2],
+    up: quant::Projection,
+    down: quant::Projection,
 }
 struct Dispatch {
     pipeline: w::ComputePipeline,
@@ -55,6 +58,7 @@ pub(super) struct Encoder {
     state: Mutex<State>,
     weights_bytes: u64,
     pub(super) subgroup: bool,
+    pub(super) int8: bool,
 }
 fn prefix(half: bool) -> &'static str {
     if half {
@@ -64,7 +68,7 @@ fn prefix(half: bool) -> &'static str {
     }
 }
 impl Encoder {
-    pub(super) fn load(r: &Reader<'_>, setup: &WgpuSetup, half: bool) -> Result<Self> {
+    pub(super) fn load(r: &Reader<'_>, setup: &WgpuSetup, half: bool, int8: bool) -> Result<Self> {
         let dev = &setup.device;
         let total = std::cell::Cell::new(0u64);
         let upload = |key: &str, shape: &[usize], fp16: bool| -> Result<Buffer> {
@@ -98,6 +102,40 @@ impl Encoder {
                 upload(&format!("{key}.bias"), &[n], fp16)?,
             ])
         };
+        let info = setup.adapter.get_info();
+        let subgroup = half
+            && info.vendor == 0x8086
+            && info.subgroup_min_size >= 8
+            && dev.features().contains(w::Features::SUBGROUP)
+            && std::env::var_os("SVK_WIDE_ACCUM").is_none();
+
+        if int8 {
+            ensure!(
+                subgroup,
+                "Intel INT8 requires Intel Vulkan FP16 with subgroups of at least eight lanes"
+            );
+            ensure!(
+                dev.limits().max_storage_buffers_per_shader_stage >= 6,
+                "INT8 requires 6 storage bindings"
+            );
+        }
+        let mut pack_pipelines = HashMap::new();
+        let mut project =
+            |key: &str, k: usize, n: usize, fp: bool, index: usize| -> Result<quant::Projection> {
+                // Keep sensitive early layers and the TP transition in floating point.
+                // FFN 49 always uses FP32. See docs/performance/ROUND4.md.
+                let enabled = int8 && fp && matches!(index,20..=39|41..=49|60..=69);
+                if !enabled {
+                    return Ok(quant::Projection {
+                        pair: pair(key, k, n, fp)?,
+                        scales: None,
+                    });
+                }
+                let bias = upload(&format!("{key}.bias"), &[n], true)?;
+                let source = upload(&format!("{key}.weight"), &[k, n], true)?;
+                total.set(total.get() - source.size() / 2 + (n * 4) as u64);
+                quant::Projection::quantize(source, n, bias, setup, &mut pack_pipelines)
+            };
         let mut layers = Vec::with_capacity(70);
         for i in 0..70 {
             let p = match i {
@@ -109,16 +147,16 @@ impl Encoder {
             let fp = half && i != 49;
             layers.push(Weights {
                 norm1: pair(&format!("{p}.norm1"), 0, n, false)?,
-                qkv: pair(&format!("{p}.self_attn.linear_q_k_v"), n, 1536, half)?,
-                out: pair(&format!("{p}.self_attn.linear_out"), 512, 512, half)?,
+                qkv: project(&format!("{p}.self_attn.linear_q_k_v"), n, 1536, half, i)?,
+                out: project(&format!("{p}.self_attn.linear_out"), 512, 512, half, i)?,
                 taps: upload(
                     &format!("{p}.self_attn.fsmn_block.weight"),
                     &[11, 512],
                     half,
                 )?,
                 norm2: pair(&format!("{p}.norm2"), 0, 512, false)?,
-                up: pair(&format!("{p}.feed_forward.w_1"), 512, 2048, fp)?,
-                down: pair(&format!("{p}.feed_forward.w_2"), 2048, 512, fp)?,
+                up: project(&format!("{p}.feed_forward.w_1"), 512, 2048, fp, i)?,
+                down: project(&format!("{p}.feed_forward.w_2"), 2048, 512, fp, i)?,
             });
             // Flush staging allocations incrementally instead of holding a full second model.
             if i % 4 == 3 {
@@ -128,13 +166,8 @@ impl Encoder {
         }
         let after = pair("encoder.after_norm", 0, 512, false)?;
         setup.queue.submit([]);
-        let info = setup.adapter.get_info();
-        let subgroup = half
-            && info.vendor == 0x8086
-            && info.subgroup_min_size >= 8
-            && dev.features().contains(w::Features::SUBGROUP)
-            && std::env::var_os("SVK_WIDE_ACCUM").is_none();
         Ok(Self {
+            int8,
             subgroup,
             setup: setup.clone(),
             layers,
@@ -190,6 +223,11 @@ impl Encoder {
                 U::STORAGE | U::COPY_SRC,
             )
         };
+        let scratch = self.int8.then(|| quant::Scratch {
+            narrow: alloc(t * 512, U::STORAGE),
+            wide: alloc(t * 2048, U::STORAGE),
+            scales: alloc(t * 4, U::STORAGE),
+        });
         let h = self.half;
         let input = alloc(t * 560 * 4, U::STORAGE | U::COPY_DST);
         let x = alloc(t * 512 * 4, U::STORAGE | U::COPY_SRC | U::COPY_DST);
@@ -209,10 +247,10 @@ impl Encoder {
         let grid = (t as u32, 1, 1);
         let d = (t as u32).div_ceil(16);
         let sg = self.subgroup;
-        let qk = if sg && t >= 128 && dev.limits().max_compute_workgroup_storage_size >= 16384 {
-            include_str!("qk_shared.wgsl")
+        let (qk, qk_grid) = if sg {
+            (include_str!("qk_sg.wgsl"), (d, (t as u32).div_ceil(8), 4))
         } else {
-            include_str!("qk.wgsl")
+            (include_str!("qk.wgsl"), (d, d, 4))
         };
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
@@ -225,8 +263,8 @@ impl Encoder {
                 (residual, &norm, 512)
             };
             builder.norm(src, &b.norm1, normed, h, grid)?;
-            builder.linear(normed, &b.qkv, &qkv, (t, k, 1536), h, false)?;
-            builder.kernel(qk, h, &[&qkv, &scores], (d, d, 4))?;
+            builder.projection(normed, &b.qkv, &qkv, (t, k, 1536), h, scratch.as_ref())?;
+            builder.kernel(qk, h, &[&qkv, &scores], qk_grid)?;
             builder.kernel(
                 if sg {
                     include_str!("softmax8.wgsl")
@@ -239,15 +277,19 @@ impl Encoder {
             )?;
             builder.kernel(
                 if sg {
-                    include_str!("av4.wgsl")
+                    include_str!("av_sg.wgsl")
                 } else {
                     include_str!("av.wgsl")
                 },
                 h,
                 &[&qkv, &scores, &att],
-                (4, (t as u32).div_ceil(4), 1),
+                if sg {
+                    (8, (t as u32).div_ceil(8), 1)
+                } else {
+                    (4, (t as u32).div_ceil(4), 1)
+                },
             )?;
-            builder.linear(&att, &b.out, &context, (t, 512, 512), h, false)?;
+            builder.projection(&att, &b.out, &context, (t, 512, 512), h, scratch.as_ref())?;
             builder.capture("attention", i, &context, h);
             builder.kernel(
                 include_str!("fsmn.wgsl"),
@@ -262,8 +304,8 @@ impl Encoder {
                 (&norm, &wide, &att, h)
             };
             builder.norm(residual, &b.norm2, a, fp, grid)?;
-            builder.linear(a, &b.up, big, (t, 512, 2048), fp, true)?;
-            builder.linear(big, &b.down, down, (t, 2048, 512), fp, false)?;
+            builder.projection(a, &b.up, big, (t, 512, 2048), fp, scratch.as_ref())?;
+            builder.projection(big, &b.down, down, (t, 2048, 512), fp, scratch.as_ref())?;
             builder.kernel(include_str!("add.wgsl"), fp, &[down, residual], grid)?;
             builder.capture("layer", i, residual, false);
         }
@@ -426,7 +468,7 @@ impl Builder<'_> {
         relu: bool,
     ) -> Result<()> {
         let (t, k, n) = shape;
-        if self.subgroup && half && k.is_multiple_of(8) && n.is_multiple_of(64) {
+        if self.subgroup && half && k.is_multiple_of(16) && n.is_multiple_of(64) {
             return self.dispatch(
                 ffn::shader(k, n, relu),
                 &[x, &pair[0], &pair[1], out],

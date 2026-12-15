@@ -20,3 +20,7 @@
 ## 多语言
 
 运行 `python -X utf8 tests/multilingual.py --device NVIDIA`。该脚本固定五个官方 MP3 的哈希并转为 WAV，对每个样本分别使用自动识别和手动指定语言。对比相同条件下的 Burn CPU FP32 与 RTX 5080 Vulkan 混合 FP16。中文、英文、日语、韩语和粤语全部自动识别出相应语言，10/10 组的折叠 token 序列完全一致。[原始输出](model/multilingual.jsonl)。日语在指定语言和 auto 下的文本有差异，两种设备上都能复现。
+
+## Intel 混合 INT8
+
+[第四轮](performance/ROUND4.md)记录量化策略筛选、逐帧与 CTC 折叠后差异。该路径默认关闭。

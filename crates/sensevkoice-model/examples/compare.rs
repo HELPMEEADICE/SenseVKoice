@@ -48,7 +48,11 @@ fn main() -> Result<()> {
         (burn::tensor::Device::flex(), Precision::Fp32, None)
     };
     let model = if let Some(s) = setup.filter(|_| std::env::var_os("SVK_BURN_ONLY").is_none()) {
-        Model::load_wgpu(Path::new(&args[1]), &device, precision, &s)?
+        if std::env::var_os("SVK_PROFILE_INT8").is_some() {
+            Model::load_intel_int8(Path::new(&args[1]), &device, &s)?
+        } else {
+            Model::load_wgpu(Path::new(&args[1]), &device, precision, &s)?
+        }
     } else {
         Model::load(Path::new(&args[1]), &device, precision)?
     };

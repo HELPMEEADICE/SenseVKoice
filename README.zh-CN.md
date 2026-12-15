@@ -45,3 +45,13 @@ python tools/convert/convert.py models/sensevoice-small
 - [技术决策与许可](docs/DECISIONS.md)
 
 SenseVKoice 代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。版权所有 © 2026 SenseVKoice 贡献者。模型及其衍生权重适用独立条款，未随仓库分发。
+
+## Intel 混合 INT8
+
+在支持 FP16 和子组的 Intel Vulkan 设备上可显式启用。使用现有权重，加载时在 GPU 上打包，无需另行转换。Rust 配置使用 `.precision(Precision::Fp16).intel_int8(true)`。JSON 的 `precision` 表示基础浮点精度，`int8_projections` 表示实际启用了混合投影。量化可能改变识别结果，默认关闭。
+
+~~~powershell
+target/release/sensevkoice transcribe models/sensevoice-small/zh.wav --backend vulkan --device Intel --precision fp16 --intel-int8 --json
+~~~
+
+查看[交替实测、逐层误差和尾延迟](docs/performance/ROUND4.md)。
