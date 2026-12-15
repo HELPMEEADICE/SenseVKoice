@@ -26,6 +26,12 @@ python tools/convert/convert.py models/sensevoice-small
 
 --device 支持编号或唯一名称片段。默认优先独显、核显，然后回退 CPU。显式指定 Vulkan 时可加 --cpu-fallback。请以 JSON 的 backend、device、precision 和 fallback_reason 判断实际路径。输入支持 PCM16 或 float32 WAV。语言可选 auto、zh、en、ja、ko、yue。默认启用 ITN。长音频按低能量位置分段，跨段词可能受影响。
 
+## Vulkan 加速
+
+默认启用共享 Burn 设备的 WGSL 编码器。识别 JSON 中的 encoder 字段显示 wgsl 或 burn。可在模型转换后运行 `python tools/pack/pack.py models/sensevoice-small` 生成可选的混合精度权重，加快 FP16 加载。建议保留原始 FP32 文件供 CPU 回退。修改模型后应删除旧的混合精度文件并重新生成。
+
+在 PowerShell 中设置 `$env:SVK_BURN_ONLY='1'` 可在新建识别器时恢复通用 Burn 路径。用 `Remove-Item Env:SVK_BURN_ONLY` 恢复默认。详见[优化前后实测](docs/performance/OPTIMIZATION.md)。
+
 ## 集成和验收
 
 [Rust 示例](crates/sensevkoice/examples/recognize.rs) 支持模型复用。单声道 f32 和 i16 分别调用 transcribe_pcm 和 transcribe_i16。MinGW 宿主程序必须在最终链接时应用 [build.rs](build.rs) 中的参数。可选 C 和 Python 用法见 [英文文档](README.md)。

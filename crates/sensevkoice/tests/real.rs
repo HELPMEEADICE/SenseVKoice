@@ -25,3 +25,29 @@ fn official_clip() -> anyhow::Result<()> {
     assert_eq!(t.tokens, r.transcribe_file(dir.join("zh.wav"))?.tokens);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires converted weights, upstream zh.wav and a Vulkan GPU"]
+fn vulkan_plan_reuse() -> anyhow::Result<()> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/sensevoice-small");
+    let adapters = list_devices()?;
+    assert!(!adapters.is_empty());
+    for adapter in adapters {
+        let r = Recognizer::new(
+            RecognizerConfig::builder()
+                .model_dir(&dir)
+                .device(Device::Vulkan(adapter.index))
+                .precision(Precision::Fp16)
+                .cpu_fallback(false),
+        )?;
+        let first = r.transcribe_file(dir.join("zh.wav"))?;
+        assert_eq!(first.backend, "vulkan");
+        assert_eq!(first.encoder, "wgsl");
+        assert_eq!(first.text, "开放时间早上9点至下午5点。");
+        for samples in [400, 16000, 16000] {
+            r.transcribe_pcm(&vec![0.0; samples], 16000)?;
+        }
+        assert_eq!(first.tokens, r.transcribe_file(dir.join("zh.wav"))?.tokens);
+    }
+    Ok(())
+}

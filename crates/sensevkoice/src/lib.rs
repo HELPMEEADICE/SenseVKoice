@@ -84,6 +84,7 @@ pub struct Transcript {
     pub inference_ms: f64,
     pub decoding_ms: f64,
     pub total_ms: f64,
+    pub encoder: &'static str,
     pub backend: &'static str,
     pub device: String,
     pub precision: Precision,
@@ -132,7 +133,11 @@ impl Session {
     }
     fn gpu(c: &RecognizerConfig) -> Result<Self> {
         let gpu = sensevkoice_backend::open(&c.device, c.precision)?;
-        let model = Model::load(&c.model_dir, &gpu.device, gpu.precision)?;
+        let model = if std::env::var_os("SVK_BURN_ONLY").is_some() {
+            Model::load(&c.model_dir, &gpu.device, gpu.precision)?
+        } else {
+            Model::load_wgpu(&c.model_dir, &gpu.device, gpu.precision, &gpu.setup)?
+        };
         gpu.device.sync().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(Self {
             model,
@@ -156,23 +161,23 @@ fn ms(t: Duration) -> f64 {
 }
 #[derive(Serialize)]
 pub struct MemoryPool {
+    pub wgsl_bytes: u64,
     pub bytes_in_use: u64,
     pub bytes_reserved: u64,
     pub bytes_padding: u64,
 }
 impl Recognizer {
     pub fn memory_pool(&self) -> Result<Option<MemoryPool>> {
-        Ok(self
+        let session = self
             .session
             .lock()
-            .map_err(|_| anyhow::anyhow!("session unavailable"))?
-            .device
-            .memory_pool_usage()
-            .map(|p| MemoryPool {
-                bytes_in_use: p.bytes_in_use,
-                bytes_reserved: p.bytes_reserved,
-                bytes_padding: p.bytes_padding,
-            }))
+            .map_err(|_| anyhow::anyhow!("session unavailable"))?;
+        Ok(session.device.memory_pool_usage().map(|p| MemoryPool {
+            wgsl_bytes: session.model.encoder_bytes(),
+            bytes_in_use: p.bytes_in_use,
+            bytes_reserved: p.bytes_reserved,
+            bytes_padding: p.bytes_padding,
+        }))
     }
     pub fn new(config: RecognizerConfig) -> Result<Self> {
         let c = config.build()?;
@@ -280,6 +285,11 @@ impl Recognizer {
             decoding_ms: ms(decode),
             total_ms,
             real_time_factor: total_ms / audio_duration_ms,
+            encoder: if session.model.encoder_bytes() > 0 {
+                "wgsl"
+            } else {
+                "burn"
+            },
             backend: session.backend,
             device: session.name.clone(),
             precision: session.precision,

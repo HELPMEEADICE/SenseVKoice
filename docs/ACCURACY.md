@@ -2,6 +2,8 @@
 
 2026-12-16，Windows x86-64。评估使用 [SenseVoiceSmall 官方样本](https://huggingface.co/FunAudioLLM/SenseVoiceSmall/tree/3847d57b6bdf2dd8875cb1508d2af43d80a16bf7/example)。没有独立人工标注，因此只能报告实现间的一致性，不能推断 CER 或 WER。
 
+最新 WGSL 路径的中韩逐层误差、五语对照与原始数据见[优化报告](performance/OPTIMIZATION.md)。下文保留通用 Burn 路径基线。
+
 ## 中文样本
 
 - 48 kHz WAV 经 Rust 窗函数 sinc 重采样后，与 SciPy 参考 PCM 的余弦相似度为 0.999980906456。重采样滤波器存在差异。

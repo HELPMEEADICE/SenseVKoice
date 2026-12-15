@@ -4,6 +4,12 @@
 
 Offline SenseVoice Small inference in Rust. VK stands for Vulkan. One Burn model runs on WGPU Vulkan or Flex CPU. A loaded recognizer keeps all 70 encoder blocks resident across calls. There is no network request, Python runtime, CUDA, PyTorch or ONNX Runtime on the native inference path.
 
+## Vulkan acceleration
+
+The default encoder uses custom WGSL on the same Vulkan device and queue as Burn. Check `encoder` in the JSON result. Set `SVK_BURN_ONLY=1` before creating the recognizer to select the original Burn implementation. Unset the variable to restore WGSL. See the [measurements](docs/performance/OPTIMIZATION.md).
+
+After converting the checkpoint, optionally run `python tools/pack/pack.py models/sensevoice-small` for faster mixed-precision loading. Keep the FP32 file for CPU fallback and regenerate the packed copy when replacing weights. See [packing and hashes](docs/performance/NVIDIA.md).
+
 ## Build and prepare weights
 
 Use recent stable Rust with a native linker. A Vulkan driver is needed for GPU execution. On Windows use Visual Studio C++ Build Tools with Rust MSVC, or a matching MinGW-w64 toolchain. This checkout was exercised with MSYS2 UCRT64. Build from the repository root.

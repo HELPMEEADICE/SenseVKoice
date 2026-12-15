@@ -1,0 +1,69 @@
+{
+  "different_token_runs": 0,
+  "first": {
+    "audio_duration_ms": 5000.0,
+    "backend": "vulkan",
+    "decoding_ms": 0.011300000000000001,
+    "device": "Intel(R) RaptorLake-S Mobile Graphics Controller",
+    "emotion": "NEUTRAL",
+    "encoder": "wgsl",
+    "events": [
+      "Speech"
+    ],
+    "fallback_reason": null,
+    "inference_ms": 195.28119999999998,
+    "language": "zh",
+    "precision": "fp32",
+    "preprocessing_ms": 1.3537,
+    "real_time_factor": 0.03932954,
+    "text": "开饭时间早上9点至下午5点。",
+    "tokens": [
+      24884,
+      25004,
+      24993,
+      25016,
+      12227,
+      19359,
+      13161,
+      18926,
+      13153,
+      9931,
+      9699,
+      14487,
+      16535,
+      9932,
+      10686,
+      9695,
+      14487,
+      9729
+    ],
+    "total_ms": 196.64770000000001
+  },
+  "inference": {
+    "mean_ms": 177.06867333333332,
+    "p50_ms": 168.1166,
+    "p95_ms": 217.9634,
+    "p99_ms": 225.8167
+  },
+  "iterations": 30,
+  "memory_pool": {
+    "bytes_in_use": 8680,
+    "bytes_padding": 152,
+    "bytes_reserved": 10743552,
+    "wgsl_bytes": 949067248
+  },
+  "model_load_ms": 795.6023,
+  "real_time_factor": 0.035676686666666665,
+  "requested_precision": "fp32",
+  "shader_init_ms": null,
+  "speed_x": 28.02950871932614,
+  "threads": 4,
+  "total": {
+    "mean_ms": 178.38343333333336,
+    "p50_ms": 169.3309,
+    "p95_ms": 219.1053,
+    "p99_ms": 226.98489999999998
+  },
+  "warmup": 5,
+  "sampled_peak_rss_bytes": 1483284480
+}

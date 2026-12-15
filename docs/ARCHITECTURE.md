@@ -19,6 +19,14 @@ The constructor reads CMVN and tokens, selects a physical Vulkan adapter or CPU,
 
 The forward path keeps the 70 blocks on the selected device. It reads back frame argmax IDs before returning, so the inference timer includes GPU completion. Diagnostic traces read entire tensors and introduce extra synchronization. See [model mapping](model/README.md) and [audio parity](audio/README.md).
 
+### Vulkan fast path
+
+Model::load_wgpu shares Burn's verified WgpuSetup. The encoder uploads one set of weights and reuses pipelines across lengths. A single cached plan owns exact-size scratch buffers and bind groups. Changing frame count or enabling tracing replaces the plan. No attention padding is introduced. A normal encoder invocation clears the first residual and submits all 70 blocks together. The 2 × 2 QK tile handles odd lengths with masked stores. FP16 storage retains FP32 accumulation, normalization, residuals, softmax and the sensitive final main-stack FFN.
+
+The encoder returns the final [T,512] hidden state through a host staging buffer to a Burn tensor for tp_norm. NVIDIA uses Burn for projection and argmax. Intel stages normalized states to a 25,056-wide tiled CTC head and reduces logits to 98 winners per frame. It excludes the padded class, rejects nonfinite values, passes winner scores back to Burn for argmax and maps groups to token IDs on the host. Diagnostic traces use full logits. Synchronization and these transfers count toward inference time. The program does not assume zero-copy interoperability.
+
+Model::load preserves the generic Burn implementation for CPU and Vulkan comparison. SVK_BURN_ONLY selects it at recognizer creation. The FP16 fast path prefers the optional packed checkpoint. The loader checks layout, shapes, types and finite values. Only the packing tool checks the source hash. See [operator profile](performance/PROFILE.md) and [benchmark](performance/OPTIMIZATION.md).
+
 ## Error model and lifecycle
 
 Fallible calls return anyhow::Result. Invalid WAVs, malformed weights, unsupported sample rates and invalid selections carry context. The default CLI tries a discrete GPU first. Explicit Vulkan selection is strict unless --cpu-fallback is set. The library default permits CPU fallback. A failed GPU load or first segment can switch the session permanently to FP32 CPU and records fallback_reason. An error after a successful segment aborts the call to avoid reporting a mixed-backend transcript. Fatal driver failures, aborts and hung GPU queues are outside Rust unwind recovery. Restart the host after a device reset.

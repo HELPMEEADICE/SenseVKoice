@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::{
     DType, Device as BurnDevice, DeviceKind,
     wgpu::{
-        WgpuBackend,
+        WgpuBackend, WgpuSetup,
         wgpu::{self, DeviceType, Features},
     },
 };
@@ -33,6 +33,8 @@ pub struct Adapter {
 
 pub struct Gpu {
     pub device: BurnDevice,
+    /// Logical Vulkan device and queue registered with Burn, shared across opens.
+    pub setup: WgpuSetup,
     pub name: String,
     pub precision: Precision,
 }
@@ -41,7 +43,7 @@ struct Entry {
     adapter: Adapter,
     selector: DeviceKind,
     kind: DeviceType,
-    initialized: Mutex<Option<(BurnDevice, bool)>>,
+    initialized: Mutex<Option<(BurnDevice, WgpuSetup, bool)>>,
 }
 
 fn inventory() -> &'static [Entry] {
@@ -137,7 +139,7 @@ pub fn open(device: &Device, precision: Precision) -> Result<Gpu> {
         .lock()
         .map_err(|_| anyhow::anyhow!("GPU initialization panicked"))?;
 
-    let (device, fp16) = match state.as_ref() {
+    let (device, setup, fp16) = match state.as_ref() {
         Some(result) => result.clone(),
         None => {
             let (device, setup) = BurnDevice::wgpu_options()
@@ -156,12 +158,13 @@ pub fn open(device: &Device, precision: Precision) -> Result<Gpu> {
             let supported = a.fp16
                 && setup.device.features().contains(Features::SHADER_F16)
                 && device.supports_dtype(DType::F16);
-            *state = Some((device.clone(), supported));
-            (device, supported)
+            *state = Some((device.clone(), setup.clone(), supported));
+            (device, setup, supported)
         }
     };
     Ok(Gpu {
         device,
+        setup,
         name: a.name.clone(),
         precision: if fp16 { precision } else { Precision::Fp32 },
     })

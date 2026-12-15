@@ -1,5 +1,7 @@
 # CPU 与 Vulkan 实测
 
+**下表为优化前基线。** 当前默认实现见 [WGSL 优化前后对照和完整复测](performance/OPTIMIZATION.md)。
+
 Windows x86-64，Core i9-14900HX，Intel RaptorLake-S Mobile 核显与 NVIDIA RTX 5080 Laptop。硬件编号和驱动见[设备清单](performance/results/devices.json)。使用同一套 16 kHz PCM16 WAV。取官方中文样本前 5 秒，另将样本重复并截取 10 秒。截断会改变语境，此处仅测吞吐量。
 
 每种配置和时长使用新的进程。记录一次首轮，另预热 5 次，再连续执行 30 次。每个进程复用同一组权重。模型加载包括运行时设备初始化、文件读取、格式转换及初次上传同步。首次推理包含惰性编译。无法从端到端计时中单独分离 shader 编译，JSON 的 shader_init_ms 为 null。驱动已有缓存可能影响首轮结果。

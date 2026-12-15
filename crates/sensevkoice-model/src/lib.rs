@@ -14,6 +14,7 @@ use std::{
     path::Path,
 };
 
+mod fast;
 const VOCAB: usize = 25055;
 const INPUT: usize = 560;
 type Matrix = Tensor<2>;
@@ -49,15 +50,20 @@ struct Block {
 }
 /// The checkpoint stays on the requested device across calls.
 pub struct Model {
+    fast: Option<fast::Encoder>,
     blocks: Vec<Block>,
     after: Norm,
     tp: Norm,
-    ctc: Linear,
+    ctc: Head,
     embedding: Vec<f32>,
     device: Device,
     dtype: FloatDType,
 }
 
+enum Head {
+    Burn(Box<Linear>),
+    Tiled(Box<fast::ctc::Projection>),
+}
 struct Reader<'a> {
     file: File,
     header: Metadata,
@@ -66,14 +72,16 @@ struct Reader<'a> {
     dtype: DType,
 }
 impl Reader<'_> {
-    fn values(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    fn raw(&self, key: &str, shape: &[usize]) -> Result<(Vec<u8>, Dtype)> {
         let tensor = self
             .header
             .info(key)
             .with_context(|| format!("missing {key}"))?;
         ensure!(
-            tensor.dtype == Dtype::F32 && tensor.shape == shape,
-            "expected FP32 {shape:?} for {key}, got {:?} {:?}",
+            (tensor.dtype == Dtype::F32
+                || (self.dtype == DType::F16 && tensor.dtype == Dtype::F16))
+                && tensor.shape == shape,
+            "expected float {shape:?} for {key}, got {:?} {:?}",
             tensor.dtype,
             tensor.shape
         );
@@ -84,15 +92,36 @@ impl Reader<'_> {
         let mut f = &self.file;
         f.seek(SeekFrom::Start(self.start + lo as u64))?;
         f.read_exact(&mut raw)?;
-        let data: Vec<_> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect();
-        ensure!(data.iter().all(|x| x.is_finite()), "nonfinite {key}");
-        Ok(data)
+        let finite = if tensor.dtype == Dtype::F16 {
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&b| u16::from_le_bytes(b) & 0x7c00 != 0x7c00)
+        } else {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&b| f32::from_le_bytes(b).is_finite())
+        };
+        ensure!(finite, "nonfinite {key}");
+        Ok((raw, tensor.dtype))
+    }
+    fn values(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        let (raw, dtype) = self.raw(key, shape)?;
+        Ok(if dtype == Dtype::F16 {
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| half::f16::from_le_bytes(b).to_f32())
+                .collect()
+        } else {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect()
+        })
     }
     fn tensor<const N: usize>(
         &self,
@@ -100,6 +129,20 @@ impl Reader<'_> {
         shape: [usize; N],
         dtype: DType,
     ) -> Result<Tensor<N>> {
+        if dtype == DType::F16 && self.header.info(key).is_some_and(|t| t.dtype == Dtype::F16) {
+            let (raw, _) = self.raw(key, &shape)?;
+            let vals: Vec<half::f16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(half::f16::from_le_bytes)
+                .collect();
+            return Ok(Tensor::from_data(
+                TensorData::new(vals, shape),
+                (self.device, dtype),
+            ));
+        }
         Ok(Tensor::from_data(
             TensorData::new(self.values(key, &shape)?, shape),
             (self.device, dtype),
@@ -190,8 +233,44 @@ fn encode_positions(x: &mut [f32]) {
 
 impl Model {
     pub fn load(dir: &Path, device: &Device, precision: Precision) -> Result<Self> {
-        let mut file =
-            File::open(dir.join("model.safetensors")).context("open model.safetensors")?;
+        Self::load_inner(dir, device, precision, None)
+    }
+    pub fn load_wgpu(
+        dir: &Path,
+        device: &Device,
+        precision: Precision,
+        setup: &burn::tensor::wgpu::WgpuSetup,
+    ) -> Result<Self> {
+        Self::load_inner(dir, device, precision, Some(setup))
+    }
+    /// Replay the current encoder plan with GPU timestamps, returning cumulative milliseconds.
+    pub fn profile_encoder(&self) -> Result<std::collections::BTreeMap<&'static str, f64>> {
+        self.fast
+            .as_ref()
+            .context("WGSL encoder not active")?
+            .measure()
+    }
+    pub fn encoder_bytes(&self) -> u64 {
+        self.fast.as_ref().map_or(0, fast::Encoder::bytes)
+            + match &self.ctc {
+                Head::Burn(_) => 0,
+                Head::Tiled(p) => p.bytes(),
+            }
+    }
+    fn load_inner(
+        dir: &Path,
+        device: &Device,
+        precision: Precision,
+        setup: Option<&burn::tensor::wgpu::WgpuSetup>,
+    ) -> Result<Self> {
+        let half = dir.join("model.fp16.safetensors");
+        let packed = setup.is_some() && precision == Precision::Fp16 && half.is_file();
+        let mut file = File::open(if packed {
+            half
+        } else {
+            dir.join("model.safetensors")
+        })
+        .context("open model weights")?;
         let mut prefix = [0u8; 8];
         file.read_exact(&mut prefix)?;
         let length = u64::from_le_bytes(prefix);
@@ -203,6 +282,17 @@ impl Model {
         file.read_exact(&mut bytes)?;
         let header: Metadata =
             serde_json::from_slice(&bytes).context("invalid SafeTensors metadata")?;
+        if packed {
+            ensure!(
+                header
+                    .metadata()
+                    .as_ref()
+                    .and_then(|m| m.get("layout"))
+                    .map(String::as_str)
+                    == Some("sensevkoice-v1-fp16"),
+                "invalid packed layout, regenerate with tools/pack/pack.py"
+            );
+        }
         ensure!(
             header.tensors().len() == 917,
             "unexpected checkpoint parameter count"
@@ -224,17 +314,29 @@ impl Model {
             dtype: dtype.into(),
         };
 
-        let mut blocks = vec![r.block("encoder.encoders0.0", INPUT)?];
-        for (stack, count) in [("encoders", 49), ("tp_encoders", 20)] {
-            for i in 0..count {
-                blocks.push(r.block(&format!("encoder.{stack}.{i}"), 512)?)
+        let fast = setup
+            .map(|s| fast::Encoder::load(&r, s, precision == Precision::Fp16))
+            .transpose()?;
+        let mut blocks = Vec::new();
+        if fast.is_none() {
+            blocks.push(r.block("encoder.encoders0.0", INPUT)?);
+            for (stack, count) in [("encoders", 49), ("tp_encoders", 20)] {
+                for i in 0..count {
+                    blocks.push(r.block(&format!("encoder.{stack}.{i}"), 512)?)
+                }
             }
         }
         Ok(Self {
+            fast,
             blocks,
             after: r.norm("encoder.after_norm", 512)?,
             tp: r.norm("encoder.tp_norm", 512)?,
-            ctc: r.linear("ctc.ctc_lo", 512, VOCAB)?,
+            ctc: match setup {
+                Some(setup) if setup.adapter.get_info().vendor == 0x8086 => Head::Tiled(Box::new(
+                    fast::ctc::Projection::load(&r, setup, precision == Precision::Fp16)?,
+                )),
+                _ => Head::Burn(Box::new(r.linear("ctc.ctc_lo", 512, VOCAB)?)),
+            },
             embedding: r.values("embed.weight", &[16, INPUT])?,
             device: device.clone(),
             dtype,
@@ -247,6 +349,8 @@ impl Model {
         language: Language,
         itn: bool,
         mut trace: Option<&mut Trace<'_>>,
+        candidates: Option<&mut Vec<usize>>,
+        mark: &mut impl FnMut(&'static str) -> Result<()>,
     ) -> Result<Matrix> {
         ensure!(
             features.frames > 0 && features.frames.checked_mul(INPUT) == Some(features.data.len()),
@@ -263,46 +367,92 @@ impl Model {
         }
         input.extend_from_slice(&features.data);
         encode_positions(&mut input);
-        let mut x = Matrix::from_data(
-            TensorData::new(input, [t, INPUT]),
-            (&self.device, DType::F32),
-        );
-        if let Some(f) = trace.as_mut() {
-            f("embedding", &x)?
-        }
+        let mut x = if let Some(encoder) = &self.fast {
+            if let Some(f) = trace.as_mut() {
+                f(
+                    "embedding",
+                    &Matrix::from_data(TensorData::new(input.clone(), [t, INPUT]), &self.device),
+                )?;
+            }
+            encoder.run(&input, &self.device, trace.as_deref_mut())?
+        } else {
+            let x = Matrix::from_data(
+                TensorData::new(input, [t, INPUT]),
+                (&self.device, DType::F32),
+            );
+            if let Some(f) = trace.as_mut() {
+                f("embedding", &x)?
+            }
+            x
+        };
+        mark(if self.fast.is_some() {
+            "wgsl_encoder"
+        } else {
+            "embedding"
+        })?;
         for (i, b) in self.blocks.iter().enumerate() {
             if i == 50 {
                 x = self.after.apply(x)
             }
-            let qkv = b.qkv.apply(b.norm1.apply(x.clone()).cast(self.dtype));
+            let h = b.norm1.apply(x.clone()).cast(self.dtype);
+            mark("norm1_cast")?;
+            let qkv = b.qkv.apply(h);
+            mark("qkv")?;
             let heads = |a: Matrix| a.reshape([t, 4, 128]).swap_dims(0, 1);
             let q = heads(qkv.clone().narrow(1, 0, 512)) * 128f32.sqrt().recip();
             let k = heads(qkv.clone().narrow(1, 512, 512));
             let v = qkv.narrow(1, 1024, 512);
+            mark("split_scale")?;
             let score = q.matmul(k.swap_dims(1, 2));
-            let att = softmax(score.cast(FloatDType::F32), 2)
-                .cast(self.dtype)
-                .matmul(heads(v.clone()));
+            mark("qk")?;
+            let probs = softmax(score.cast(FloatDType::F32), 2).cast(self.dtype);
+            mark("softmax_cast")?;
+            let att = probs.matmul(heads(v.clone()));
+            mark("av")?;
             let context = b.out.apply(att.swap_dims(0, 1).reshape([t, 512]));
+            mark("attention_output")?;
             // Depthwise convolution over the value sequence, no batch padding.
             let windows: Tensor<3> = v
                 .clone()
                 .pad([(5, 5), (0, 0)], PadMode::Constant(0.))
                 .unfold(0, 11, 1);
+            mark("fsmn_unfold")?;
             let memory = (windows * b.memory.clone()).sum_dim(2).reshape([t, 512]) + v;
+            mark("fsmn_reduce")?;
             if let Some(f) = trace.as_mut() {
                 f(&format!("attention{i}"), &context)?;
                 f(&format!("fsmn{i}"), &memory)?
             }
             let sanm = context.cast(FloatDType::F32) + memory.cast(FloatDType::F32);
             x = if i == 0 { sanm } else { x + sanm };
+            mark("sanm_residual")?;
             let h = b.norm2.apply(x.clone()).cast(b.ffn_dtype);
-            x = x + b.down.apply(relu(b.up.apply(h))).cast(FloatDType::F32);
+            mark("norm2_cast")?;
+            let h = b.up.apply(h);
+            mark("ffn_up")?;
+            let h = relu(h);
+            mark("relu")?;
+            let h = b.down.apply(h);
+            mark("ffn_down")?;
+            x = x + h.cast(FloatDType::F32);
+            mark("ffn_residual")?;
             if let Some(f) = trace.as_mut() {
                 f(&format!("layer{i}"), &x)?
             }
         }
-        let y = self.ctc.apply(self.tp.apply(x).cast(self.dtype));
+        let h = self.tp.apply(x).cast(self.dtype);
+        mark("tp_norm_cast")?;
+        let y = match &self.ctc {
+            Head::Burn(proj) => proj.apply(h),
+            Head::Tiled(proj) => {
+                let (scores, indices) = proj.apply(h, candidates.is_some())?;
+                if let Some(c) = candidates {
+                    *c = indices;
+                }
+                scores
+            }
+        };
+        mark("ctc")?;
         if let Some(f) = trace.as_mut() {
             f("logits", &y)?
         }
@@ -311,23 +461,53 @@ impl Model {
 
     /// Return raw per-frame class IDs. The CTC collapse is the decoder's job.
     pub fn predict(&self, x: &Features, language: Language, itn: bool) -> Result<Vec<usize>> {
-        let logits = self.run(x, language, itn, None)?;
-        if self.dtype == FloatDType::F16 {
+        self.predict_marked(x, language, itn, &mut |_| Ok(()))
+    }
+
+    /// Diagnostic prediction. The observer can synchronize after each named operation.
+    /// Synchronizing changes fusion and queueing, so measure normal prediction separately.
+    pub fn predict_marked(
+        &self,
+        x: &Features,
+        language: Language,
+        itn: bool,
+        mark: &mut impl FnMut(&'static str) -> Result<()>,
+    ) -> Result<Vec<usize>> {
+        let mut candidates = Vec::new();
+        let logits = self.run(x, language, itn, None, Some(&mut candidates), mark)?;
+        let width = logits.dims()[1];
+        if self.dtype == FloatDType::F16 && candidates.is_empty() {
             ensure!(
                 logits.clone().is_finite().all().try_into_scalar::<bool>()?,
                 "non-finite FP16 logits, retry with FP32"
             );
+            mark("finite_check")?;
         }
-        let ids = logits.argmax(1).try_into_vec_as::<i32>()?;
+        let ids = logits.argmax(1);
+        mark("argmax")?;
+        let ids = ids.try_into_vec_as::<i32>()?;
+        mark("readback")?;
         ensure!(
-            ids.iter().all(|&id| (0..VOCAB as i32).contains(&id)),
+            ids.iter().all(|&id| (0..width as i32).contains(&id)),
             "invalid argmax"
         );
-        Ok(ids.into_iter().map(|v| v as usize).collect())
+        Ok(ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if candidates.is_empty() {
+                    v as usize
+                } else {
+                    candidates[i * width + v as usize]
+                }
+            })
+            .collect())
     }
 
     pub fn forward(&self, x: &Features, language: Language, itn: bool) -> Result<Logits> {
-        let data = self.run(x, language, itn, None)?.try_into_vec_as::<f32>()?;
+        let data = self
+            .run(x, language, itn, None, None, &mut |_| Ok(()))?
+            .try_into_vec_as::<f32>()?;
         ensure!(data.iter().all(|x| x.is_finite()), "nonfinite logits");
         Ok(Logits {
             data,
@@ -344,7 +524,7 @@ impl Model {
         itn: bool,
         mut observe: impl FnMut(&str, &Matrix) -> Result<()>,
     ) -> Result<()> {
-        let _ = self.run(x, language, itn, Some(&mut observe))?;
+        let _ = self.run(x, language, itn, Some(&mut observe), None, &mut |_| Ok(()))?;
         Ok(())
     }
 }

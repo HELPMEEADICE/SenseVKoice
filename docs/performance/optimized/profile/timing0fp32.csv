@@ -1,0 +1,6 @@
+operation,count_per_pass,mean_total_ms,p50_call_ms,p95_call_ms
+argmax,1,0.292533,0.305800,0.309500
+ctc,1,7.248800,7.290000,7.319100
+readback,1,0.172833,0.180700,0.185500
+tp_norm_cast,1,0.459333,0.462500,0.488500
+wgsl_encoder,1,141.761467,142.175000,142.466000

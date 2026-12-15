@@ -34,7 +34,7 @@ fn main() -> Result<()> {
         (4..=6).contains(&args.len()),
         "compare MODEL_DIR CMVN.f32 REFERENCE_DIR [GPU_INDEX] [fp16]"
     );
-    let (device, precision) = if let Some(index) = args.get(4) {
+    let (device, precision, setup) = if let Some(index) = args.get(4) {
         let p = if args.get(5).is_some_and(|a| a == "fp16") {
             Precision::Fp16
         } else {
@@ -42,12 +42,16 @@ fn main() -> Result<()> {
         };
         let gpu = sensevkoice_backend::open(&Device::Vulkan(index.parse()?), p)?;
         eprintln!("{} {:?}", gpu.name, gpu.precision);
-        (gpu.device, gpu.precision)
+        (gpu.device, gpu.precision, Some(gpu.setup))
     } else {
         eprintln!("Flex CPU FP32");
-        (burn::tensor::Device::flex(), Precision::Fp32)
+        (burn::tensor::Device::flex(), Precision::Fp32, None)
     };
-    let model = Model::load(Path::new(&args[1]), &device, precision)?;
+    let model = if let Some(s) = setup.filter(|_| std::env::var_os("SVK_BURN_ONLY").is_none()) {
+        Model::load_wgpu(Path::new(&args[1]), &device, precision, &s)?
+    } else {
+        Model::load(Path::new(&args[1]), &device, precision)?
+    };
     let data = read(Path::new(&args[2]))?;
     let x = Features {
         frames: data.len() / 560,

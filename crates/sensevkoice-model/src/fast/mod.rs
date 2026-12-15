@@ -1,0 +1,435 @@
+//! Fused SANM execution on Burn's own Vulkan device and queue.
+//! One command submission covers the entire encoder. Only the final hidden
+//! state crosses the public Burn/WGPU boundary. Diagnostic capture is opt-in.
+use super::{Matrix, Reader, Trace};
+use anyhow::{Context, Result, ensure};
+use burn::tensor::{
+    TensorData,
+    wgpu::{WgpuSetup, wgpu as w},
+};
+use half::slice::HalfFloatSliceExt;
+use std::{collections::HashMap, sync::Mutex};
+use w::util::DeviceExt;
+use w::{Buffer, BufferUsages as U};
+pub(crate) mod ctc;
+#[path = "../intel/matmul.rs"]
+mod matmul;
+mod timing;
+
+struct Weights {
+    norm1: [Buffer; 2],
+    qkv: [Buffer; 2],
+    out: [Buffer; 2],
+    taps: Buffer,
+    norm2: [Buffer; 2],
+    up: [Buffer; 2],
+    down: [Buffer; 2],
+}
+struct Dispatch {
+    pipeline: w::ComputePipeline,
+    group: w::BindGroup,
+    grid: (u32, u32, u32),
+}
+struct Plan {
+    frames: usize,
+    input: Buffer,
+    zero: Buffer,
+    output: Buffer,
+    staging: Buffer,
+    ops: Vec<Dispatch>,
+    captures: Vec<(usize, String, Buffer, bool)>,
+    bytes: u64,
+}
+#[derive(Default)]
+struct State {
+    pipelines: HashMap<String, w::ComputePipeline>,
+    plan: Option<Plan>,
+}
+pub(super) struct Encoder {
+    setup: WgpuSetup,
+    layers: Vec<Weights>,
+    after: [Buffer; 2],
+    half: bool,
+    state: Mutex<State>,
+    weights_bytes: u64,
+}
+fn prefix(half: bool) -> &'static str {
+    if half {
+        "enable f16; alias V=vec4<f16>;\n"
+    } else {
+        "alias V=vec4f;\n"
+    }
+}
+impl Encoder {
+    pub(super) fn load(r: &Reader<'_>, setup: &WgpuSetup, half: bool) -> Result<Self> {
+        let dev = &setup.device;
+        let total = std::cell::Cell::new(0u64);
+        let upload = |key: &str, shape: &[usize], fp16: bool| -> Result<Buffer> {
+            let (raw, ty) = r.raw(key, shape)?;
+            let mut converted;
+            let contents = if fp16 && ty == safetensors::Dtype::F32 {
+                converted = vec![half::f16::ZERO; raw.len() / 4];
+                converted.convert_from_f32_slice(
+                    bytemuck::try_cast_slice(&raw)
+                        .map_err(|_| anyhow::anyhow!("unaligned weight"))?,
+                );
+                bytemuck::cast_slice::<u16, u8>(converted.as_slice().reinterpret_cast())
+            } else {
+                ensure!(
+                    fp16 || ty == safetensors::Dtype::F32,
+                    "invalid packed dtype {key}"
+                );
+                &raw
+            };
+            total.set(total.get() + contents.len() as u64);
+            Ok(dev.create_buffer_init(&w::util::BufferInitDescriptor {
+                label: Some(key),
+                contents,
+                usage: U::STORAGE,
+            }))
+        };
+        let pair = |key: &str, k: usize, n: usize, fp16: bool| -> Result<[Buffer; 2]> {
+            let shape = if k == 0 { vec![n] } else { vec![k, n] };
+            Ok([
+                upload(&format!("{key}.weight"), &shape, fp16)?,
+                upload(&format!("{key}.bias"), &[n], fp16)?,
+            ])
+        };
+        let mut layers = Vec::with_capacity(70);
+        for i in 0..70 {
+            let p = match i {
+                0 => "encoder.encoders0.0".into(),
+                1..=49 => format!("encoder.encoders.{}", i - 1),
+                _ => format!("encoder.tp_encoders.{}", i - 50),
+            };
+            let n = if i == 0 { 560 } else { 512 };
+            let fp = half && i != 49;
+            layers.push(Weights {
+                norm1: pair(&format!("{p}.norm1"), 0, n, false)?,
+                qkv: pair(&format!("{p}.self_attn.linear_q_k_v"), n, 1536, half)?,
+                out: pair(&format!("{p}.self_attn.linear_out"), 512, 512, half)?,
+                taps: upload(
+                    &format!("{p}.self_attn.fsmn_block.weight"),
+                    &[11, 512],
+                    half,
+                )?,
+                norm2: pair(&format!("{p}.norm2"), 0, 512, false)?,
+                up: pair(&format!("{p}.feed_forward.w_1"), 512, 2048, fp)?,
+                down: pair(&format!("{p}.feed_forward.w_2"), 2048, 512, fp)?,
+            });
+            // Flush staging allocations incrementally instead of holding a full second model.
+            if i % 4 == 3 {
+                setup.queue.submit([]);
+                dev.poll(w::PollType::Poll)?;
+            }
+        }
+        let after = pair("encoder.after_norm", 0, 512, false)?;
+        setup.queue.submit([]);
+        Ok(Self {
+            setup: setup.clone(),
+            layers,
+            after,
+            half,
+            state: Mutex::default(),
+            weights_bytes: total.get(),
+        })
+    }
+    pub(super) fn bytes(&self) -> u64 {
+        self.weights_bytes
+            + self
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.plan.as_ref().map(|p| p.bytes))
+                .unwrap_or_default()
+    }
+    fn build(
+        &self,
+        t: usize,
+        pipelines: &mut HashMap<String, w::ComputePipeline>,
+        trace: bool,
+    ) -> Result<Plan> {
+        ensure!(t <= 2048, "sequence too long for fused encoder");
+        let dev = &self.setup.device;
+        let mut builder = Builder {
+            tile: if self.setup.adapter.get_info().vendor == 0x10de {
+                matmul::Tile::M16K16
+            } else {
+                matmul::Tile::M32K8
+            },
+            dev,
+            pipelines,
+            ops: Vec::new(),
+            captures: Vec::new(),
+            trace,
+        };
+        let bytes = std::cell::Cell::new(0u64);
+        let alloc = |size: usize, usage: U| {
+            bytes.set(bytes.get() + size as u64);
+            dev.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size: size as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let temp = |cols: usize, half: bool| {
+            alloc(
+                t * cols * if half { 2 } else { 4 },
+                U::STORAGE | U::COPY_SRC,
+            )
+        };
+        let h = self.half;
+        let input = alloc(t * 560 * 4, U::STORAGE | U::COPY_DST);
+        let x = alloc(t * 512 * 4, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+        let tp = temp(512, false);
+        let staging = alloc(t * 512 * 4, U::COPY_DST | U::MAP_READ);
+        let norm0 = temp(560, h);
+        let norm = temp(512, h);
+        let qkv = temp(1536, h);
+        let scores = temp(t * 4, false);
+        let att = temp(512, h);
+        let context = temp(512, h);
+        let memory = temp(512, false);
+        let wide = temp(2048, h);
+        let full_norm = temp(512, false);
+        let full_wide = temp(2048, false);
+        let full_down = temp(512, false);
+        let grid = (t as u32, 1, 1);
+        let d = (t as u32).div_ceil(16);
+        for (i, b) in self.layers.iter().enumerate() {
+            if i == 50 {
+                builder.norm(&x, &self.after, &tp, false, grid)?;
+            }
+            let residual = if i < 50 { &x } else { &tp };
+            let (src, normed, k) = if i == 0 {
+                (&input, &norm0, 560)
+            } else {
+                (residual, &norm, 512)
+            };
+            builder.norm(src, &b.norm1, normed, h, grid)?;
+            builder.linear(normed, &b.qkv, &qkv, (t, k, 1536), h, false)?;
+            builder.kernel(include_str!("qk.wgsl"), h, &[&qkv, &scores], (d, d, 4))?;
+            builder.kernel(
+                include_str!("softmax.wgsl"),
+                false,
+                &[&scores],
+                (4 * t as u32, 1, 1),
+            )?;
+            builder.kernel(
+                include_str!("av.wgsl"),
+                h,
+                &[&qkv, &scores, &att],
+                (4, (t as u32).div_ceil(4), 1),
+            )?;
+            builder.linear(&att, &b.out, &context, (t, 512, 512), h, false)?;
+            builder.capture("attention", i, &context, h);
+            builder.kernel(
+                include_str!("fsmn.wgsl"),
+                h,
+                &[&qkv, &b.taps, &context, residual, &memory],
+                grid,
+            )?;
+            builder.capture("fsmn", i, &memory, false);
+            let (a, big, down, fp) = if i == 49 {
+                (&full_norm, &full_wide, &full_down, false)
+            } else {
+                (&norm, &wide, &att, h)
+            };
+            builder.norm(residual, &b.norm2, a, fp, grid)?;
+            builder.linear(a, &b.up, big, (t, 512, 2048), fp, true)?;
+            builder.linear(big, &b.down, down, (t, 2048, 512), fp, false)?;
+            builder.kernel(include_str!("add.wgsl"), fp, &[down, residual], grid)?;
+            builder.capture("layer", i, residual, false);
+        }
+        Ok(Plan {
+            frames: t,
+            input,
+            zero: x,
+            output: tp,
+            staging,
+            ops: builder.ops,
+            captures: builder.captures,
+            bytes: bytes.get(),
+        })
+    }
+
+    pub(super) fn run(
+        &self,
+        input: &[f32],
+        device: &burn::tensor::Device,
+        mut trace: Option<&mut Trace<'_>>,
+    ) -> Result<Matrix> {
+        let t = input.len() / 560;
+        let dev = &self.setup.device;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder lock poisoned"))?;
+        if state
+            .plan
+            .as_ref()
+            .is_none_or(|p| p.frames != t || p.captures.is_empty() == trace.is_some())
+        {
+            state.plan = None;
+            state.plan = Some(self.build(t, &mut state.pipelines, trace.is_some())?);
+        }
+        let plan = state.plan.as_ref().context("missing dispatch plan")?;
+        let queue = &self.setup.queue;
+        queue.write_buffer(&plan.input, 0, bytemuck::cast_slice(input));
+        let mut cmd = dev.create_command_encoder(&Default::default());
+        // The first SANM has no input residual. Its output starts at zero on every call.
+        cmd.clear_buffer(&plan.zero, 0, None);
+        let mut start = 0;
+        for (end, name, buf, is_half) in &plan.captures {
+            encode(&mut cmd, &plan.ops[start..*end]);
+            cmd.copy_buffer_to_buffer(buf, 0, &plan.staging, 0, buf.size());
+            queue.submit([cmd.finish()]);
+            let data = read(dev, &plan.staging, buf.size(), *is_half)?;
+            if let Some(f) = trace.as_mut() {
+                f(
+                    name,
+                    &Matrix::from_data(TensorData::new(data, [t, 512]), device),
+                )?;
+            }
+            start = *end;
+            cmd = dev.create_command_encoder(&Default::default());
+        }
+        encode(&mut cmd, &plan.ops[start..]);
+        cmd.copy_buffer_to_buffer(&plan.output, 0, &plan.staging, 0, plan.output.size());
+        queue.submit([cmd.finish()]);
+        let data = read(dev, &plan.staging, plan.output.size(), false)?;
+        Ok(Matrix::from_data(TensorData::new(data, [t, 512]), device))
+    }
+}
+fn encode(cmd: &mut w::CommandEncoder, ops: &[Dispatch]) {
+    let mut pass = cmd.begin_compute_pass(&Default::default());
+    for op in ops {
+        pass.set_pipeline(&op.pipeline);
+        pass.set_bind_group(0, &op.group, &[]);
+        pass.dispatch_workgroups(op.grid.0, op.grid.1, op.grid.2);
+    }
+}
+fn read(dev: &w::Device, staging: &Buffer, size: u64, half: bool) -> Result<Vec<f32>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    staging.map_async(w::MapMode::Read, 0..size, move |result| {
+        let _ = tx.send(result);
+    });
+    dev.poll(w::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let view = staging.get_mapped_range(0..size)?;
+    let data = if half {
+        view.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| half::f16::from_le_bytes(b).to_f32())
+            .collect()
+    } else {
+        view.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect()
+    };
+    drop(view);
+    staging.unmap();
+    Ok(data)
+}
+
+struct Builder<'a> {
+    tile: matmul::Tile,
+    dev: &'a w::Device,
+    pipelines: &'a mut HashMap<String, w::ComputePipeline>,
+    ops: Vec<Dispatch>,
+    captures: Vec<(usize, String, Buffer, bool)>,
+    trace: bool,
+}
+type Grid = (u32, u32, u32);
+impl Builder<'_> {
+    fn capture(&mut self, key: &str, i: usize, b: &Buffer, half: bool) {
+        if self.trace {
+            self.captures
+                .push((self.ops.len(), format!("{key}{i}"), b.clone(), half));
+        }
+    }
+    fn norm(
+        &mut self,
+        x: &Buffer,
+        pair: &[Buffer; 2],
+        out: &Buffer,
+        h: bool,
+        g: Grid,
+    ) -> Result<()> {
+        self.kernel(
+            include_str!("norm.wgsl"),
+            h,
+            &[x, &pair[0], &pair[1], out],
+            g,
+        )
+    }
+    fn linear(
+        &mut self,
+        x: &Buffer,
+        pair: &[Buffer; 2],
+        out: &Buffer,
+        shape: (usize, usize, usize),
+        half: bool,
+        relu: bool,
+    ) -> Result<()> {
+        let (t, k, n) = shape;
+        self.dispatch(
+            self.tile.shader(k, n, half, relu),
+            &[x, &pair[0], &pair[1], out],
+            self.tile.grid(t, n),
+        )
+    }
+    fn kernel(&mut self, shader: &str, h: bool, bufs: &[&Buffer], grid: Grid) -> Result<()> {
+        self.dispatch(format!("{}{shader}", prefix(h)), bufs, grid)
+    }
+    fn dispatch(&mut self, source: String, bufs: &[&Buffer], grid: Grid) -> Result<()> {
+        let pipeline = if let Some(p) = self.pipelines.get(&source) {
+            p.clone()
+        } else {
+            let scope = self.dev.push_error_scope(w::ErrorFilter::Validation);
+            let module = self.dev.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("SANM"),
+                source: w::ShaderSource::Wgsl(source.as_str().into()),
+            });
+            let p = self
+                .dev
+                .create_compute_pipeline(&w::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            if let Some(err) = pollster::block_on(scope.pop()) {
+                anyhow::bail!("SANM pipeline: {err}")
+            }
+            self.pipelines.insert(source, p.clone());
+            p
+        };
+        let entries = bufs
+            .iter()
+            .enumerate()
+            .map(|(binding, b)| w::BindGroupEntry {
+                binding: binding as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect::<Vec<_>>();
+        let group = self.dev.create_bind_group(&w::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        self.ops.push(Dispatch {
+            pipeline,
+            group,
+            grid,
+        });
+        Ok(())
+    }
+}

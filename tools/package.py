@@ -7,7 +7,7 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 exe = 'sensevkoice.exe' if os.name == 'nt' else 'sensevkoice'
-base = 'SenseVKoice-' + platform.system().lower() + '-' + platform.machine().lower()
+base = 'SenseVKoice-optimized-' + platform.system().lower() + '-' + platform.machine().lower()
 dest = Path('target') / (base + '.zip')
 registry = Path(os.environ.get('CARGO_HOME', Path.home()/'.cargo')) / 'registry'
 tree = subprocess.check_output(['cargo','tree','--locked','--offline','-p','sensevkoice-cli',

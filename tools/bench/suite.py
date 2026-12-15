@@ -2,7 +2,7 @@
 import itertools, json, os, pathlib, subprocess, sys, time
 import psutil
 
-out = pathlib.Path("scratch/results")
+out = pathlib.Path(os.getenv("SVK_RESULTS", "scratch/results"))
 out.mkdir(exist_ok=True,parents=True)
 exe = 'target/release/sensevkoice'+('.exe' if os.name=='nt' else '')
 devices = json.loads(subprocess.check_output([exe,'devices','--json']))

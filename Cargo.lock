@@ -5631,6 +5631,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "burn",
+ "bytemuck",
+ "half",
+ "pollster",
  "safetensors 0.8.0",
  "sensevkoice-backend",
  "sensevkoice-core",

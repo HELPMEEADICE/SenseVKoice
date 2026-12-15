@@ -1,0 +1,10 @@
+{"clip": "zh", "mode": "auto", "detected": "zh", "cpu": "开放时间早上9点至下午5点。", "gpu": "开放时间早上9点至下午5点。", "matched": true}
+{"clip": "zh", "mode": "zh", "detected": "zh", "cpu": "开放时间早上9点至下午5点。", "gpu": "开放时间早上9点至下午5点。", "matched": true}
+{"clip": "en", "mode": "auto", "detected": "en", "cpu": "The tribal chieftain called for the boy and presented him with 50 pieces of gold.", "gpu": "The tribal chieftain called for the boy and presented him with 50 pieces of gold.", "matched": true}
+{"clip": "en", "mode": "en", "detected": "en", "cpu": "The tribal chieftain called for the boy and presented him with 50 pieces of gold.", "gpu": "The tribal chieftain called for the boy and presented him with 50 pieces of gold.", "matched": true}
+{"clip": "ja", "mode": "auto", "detected": "ja", "cpu": "うちの中学は弁当制で持っていきない場合は50円の学校販売のパンを買う。", "gpu": "うちの中学は弁当制で持っていきない場合は50円の学校販売のパンを買う。", "matched": true}
+{"clip": "ja", "mode": "ja", "detected": "ja", "cpu": "うちの中学は弁当制で持っていけない場合は、50円の学校販売のパンを買う。", "gpu": "うちの中学は弁当制で持っていけない場合は、50円の学校販売のパンを買う。", "matched": true}
+{"clip": "ko", "mode": "auto", "detected": "ko", "cpu": "조 금만 생각 을 하 면서 살 면 훨씬 편할 거야.", "gpu": "조 금만 생각 을 하 면서 살 면 훨씬 편할 거야.", "matched": true}
+{"clip": "ko", "mode": "ko", "detected": "ko", "cpu": "조 금만 생각 을 하 면서 살 면 훨씬 편할 거야.", "gpu": "조 금만 생각 을 하 면서 살 면 훨씬 편할 거야.", "matched": true}
+{"clip": "yue", "mode": "auto", "detected": "yue", "cpu": "呢几个字都表达唔到我想讲嘅意思。", "gpu": "呢几个字都表达唔到我想讲嘅意思。", "matched": true}
+{"clip": "yue", "mode": "yue", "detected": "yue", "cpu": "呢几个字都表达唔到我想讲嘅意思。", "gpu": "呢几个字都表达唔到我想讲嘅意思。", "matched": true}
