@@ -1,6 +1,6 @@
 //! Fused SANM execution on Burn's own Vulkan device and queue.
-//! One command submission covers the entire encoder. Only the final hidden
-//! state crosses the public Burn/WGPU boundary. Diagnostic capture is opt-in.
+//! A resident head consumes the final hidden state in the same submission.
+//! Diagnostic capture and full logits use an independent readback path.
 use super::{Matrix, Reader, Trace};
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{
@@ -12,6 +12,8 @@ use std::{collections::HashMap, sync::Mutex};
 use w::util::DeviceExt;
 use w::{Buffer, BufferUsages as U};
 pub(crate) mod ctc;
+#[path = "../intel/ffn.rs"]
+mod ffn;
 #[path = "../intel/matmul.rs"]
 mod matmul;
 mod timing;
@@ -52,6 +54,7 @@ pub(super) struct Encoder {
     half: bool,
     state: Mutex<State>,
     weights_bytes: u64,
+    pub(super) subgroup: bool,
 }
 fn prefix(half: bool) -> &'static str {
     if half {
@@ -125,7 +128,14 @@ impl Encoder {
         }
         let after = pair("encoder.after_norm", 0, 512, false)?;
         setup.queue.submit([]);
+        let info = setup.adapter.get_info();
+        let subgroup = half
+            && info.vendor == 0x8086
+            && info.subgroup_min_size >= 8
+            && dev.features().contains(w::Features::SUBGROUP)
+            && std::env::var_os("SVK_WIDE_ACCUM").is_none();
         Ok(Self {
+            subgroup,
             setup: setup.clone(),
             layers,
             after,
@@ -152,6 +162,7 @@ impl Encoder {
         ensure!(t <= 2048, "sequence too long for fused encoder");
         let dev = &self.setup.device;
         let mut builder = Builder {
+            subgroup: self.subgroup,
             tile: if self.setup.adapter.get_info().vendor == 0x10de {
                 matmul::Tile::M16K16
             } else {
@@ -197,6 +208,12 @@ impl Encoder {
         let full_down = temp(512, false);
         let grid = (t as u32, 1, 1);
         let d = (t as u32).div_ceil(16);
+        let sg = self.subgroup;
+        let qk = if sg && t >= 128 && dev.limits().max_compute_workgroup_storage_size >= 16384 {
+            include_str!("qk_shared.wgsl")
+        } else {
+            include_str!("qk.wgsl")
+        };
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
                 builder.norm(&x, &self.after, &tp, false, grid)?;
@@ -209,15 +226,23 @@ impl Encoder {
             };
             builder.norm(src, &b.norm1, normed, h, grid)?;
             builder.linear(normed, &b.qkv, &qkv, (t, k, 1536), h, false)?;
-            builder.kernel(include_str!("qk.wgsl"), h, &[&qkv, &scores], (d, d, 4))?;
+            builder.kernel(qk, h, &[&qkv, &scores], (d, d, 4))?;
             builder.kernel(
-                include_str!("softmax.wgsl"),
+                if sg {
+                    include_str!("softmax8.wgsl")
+                } else {
+                    include_str!("softmax.wgsl")
+                },
                 false,
                 &[&scores],
                 (4 * t as u32, 1, 1),
             )?;
             builder.kernel(
-                include_str!("av.wgsl"),
+                if sg {
+                    include_str!("av4.wgsl")
+                } else {
+                    include_str!("av.wgsl")
+                },
                 h,
                 &[&qkv, &scores, &att],
                 (4, (t as u32).div_ceil(4), 1),
@@ -254,12 +279,12 @@ impl Encoder {
         })
     }
 
-    pub(super) fn run(
+    fn with_plan<R>(
         &self,
         input: &[f32],
-        device: &burn::tensor::Device,
-        mut trace: Option<&mut Trace<'_>>,
-    ) -> Result<Matrix> {
+        capture: bool,
+        execute: impl FnOnce(&Plan, w::CommandEncoder) -> Result<R>,
+    ) -> Result<R> {
         let t = input.len() / 560;
         let dev = &self.setup.device;
         let mut state = self
@@ -269,10 +294,10 @@ impl Encoder {
         if state
             .plan
             .as_ref()
-            .is_none_or(|p| p.frames != t || p.captures.is_empty() == trace.is_some())
+            .is_none_or(|p| p.frames != t || p.captures.is_empty() == capture)
         {
             state.plan = None;
-            state.plan = Some(self.build(t, &mut state.pipelines, trace.is_some())?);
+            state.plan = Some(self.build(t, &mut state.pipelines, capture)?);
         }
         let plan = state.plan.as_ref().context("missing dispatch plan")?;
         let queue = &self.setup.queue;
@@ -280,26 +305,48 @@ impl Encoder {
         let mut cmd = dev.create_command_encoder(&Default::default());
         // The first SANM has no input residual. Its output starts at zero on every call.
         cmd.clear_buffer(&plan.zero, 0, None);
-        let mut start = 0;
-        for (end, name, buf, is_half) in &plan.captures {
-            encode(&mut cmd, &plan.ops[start..*end]);
-            cmd.copy_buffer_to_buffer(buf, 0, &plan.staging, 0, buf.size());
-            queue.submit([cmd.finish()]);
-            let data = read(dev, &plan.staging, buf.size(), *is_half)?;
-            if let Some(f) = trace.as_mut() {
-                f(
-                    name,
-                    &Matrix::from_data(TensorData::new(data, [t, 512]), device),
-                )?;
+        execute(plan, cmd)
+    }
+
+    /// Keep the plan locked through final readback to protect its scratch buffers.
+    pub(super) fn predict(&self, input: &[f32], head: &ctc::Projection) -> Result<Vec<usize>> {
+        self.with_plan(input, false, |plan, mut cmd| {
+            encode(&mut cmd, &plan.ops);
+            head.predict(&plan.output, plan.frames, cmd)
+        })
+    }
+
+    pub(super) fn run(
+        &self,
+        input: &[f32],
+        device: &burn::tensor::Device,
+        mut trace: Option<&mut Trace<'_>>,
+    ) -> Result<Matrix> {
+        let t = input.len() / 560;
+        let dev = &self.setup.device;
+        let queue = &self.setup.queue;
+        self.with_plan(input, trace.is_some(), |plan, mut cmd| {
+            let mut start = 0;
+            for (end, name, buf, is_half) in &plan.captures {
+                encode(&mut cmd, &plan.ops[start..*end]);
+                cmd.copy_buffer_to_buffer(buf, 0, &plan.staging, 0, buf.size());
+                queue.submit([cmd.finish()]);
+                let data = read(dev, &plan.staging, buf.size(), *is_half)?;
+                if let Some(f) = trace.as_mut() {
+                    f(
+                        name,
+                        &Matrix::from_data(TensorData::new(data, [t, 512]), device),
+                    )?;
+                }
+                start = *end;
+                cmd = dev.create_command_encoder(&Default::default());
             }
-            start = *end;
-            cmd = dev.create_command_encoder(&Default::default());
-        }
-        encode(&mut cmd, &plan.ops[start..]);
-        cmd.copy_buffer_to_buffer(&plan.output, 0, &plan.staging, 0, plan.output.size());
-        queue.submit([cmd.finish()]);
-        let data = read(dev, &plan.staging, plan.output.size(), false)?;
-        Ok(Matrix::from_data(TensorData::new(data, [t, 512]), device))
+            encode(&mut cmd, &plan.ops[start..]);
+            cmd.copy_buffer_to_buffer(&plan.output, 0, &plan.staging, 0, plan.output.size());
+            queue.submit([cmd.finish()]);
+            let data = read(dev, &plan.staging, plan.output.size(), false)?;
+            Ok(Matrix::from_data(TensorData::new(data, [t, 512]), device))
+        })
     }
 }
 fn encode(cmd: &mut w::CommandEncoder, ops: &[Dispatch]) {
@@ -338,6 +385,7 @@ fn read(dev: &w::Device, staging: &Buffer, size: u64, half: bool) -> Result<Vec<
 }
 
 struct Builder<'a> {
+    subgroup: bool,
     tile: matmul::Tile,
     dev: &'a w::Device,
     pipelines: &'a mut HashMap<String, w::ComputePipeline>,
@@ -378,6 +426,13 @@ impl Builder<'_> {
         relu: bool,
     ) -> Result<()> {
         let (t, k, n) = shape;
+        if self.subgroup && half && k.is_multiple_of(8) && n.is_multiple_of(64) {
+            return self.dispatch(
+                ffn::shader(k, n, relu),
+                &[x, &pair[0], &pair[1], out],
+                ffn::grid(t, n),
+            );
+        }
         self.dispatch(
             self.tile.shader(k, n, half, relu),
             &[x, &pair[0], &pair[1], out],

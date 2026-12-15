@@ -84,6 +84,9 @@ pub struct Transcript {
     pub inference_ms: f64,
     pub decoding_ms: f64,
     pub total_ms: f64,
+    /// True when only final frame IDs cross back to the CPU per segment.
+    pub resident: bool,
+    pub subgroup_fp16: bool,
     pub encoder: &'static str,
     pub backend: &'static str,
     pub device: String,
@@ -285,6 +288,8 @@ impl Recognizer {
             decoding_ms: ms(decode),
             total_ms,
             real_time_factor: total_ms / audio_duration_ms,
+            resident: session.model.resident(),
+            subgroup_fp16: session.model.subgroup_fp16(),
             encoder: if session.model.encoder_bytes() > 0 {
                 "wgsl"
             } else {

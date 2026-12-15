@@ -332,9 +332,13 @@ impl Model {
             after: r.norm("encoder.after_norm", 512)?,
             tp: r.norm("encoder.tp_norm", 512)?,
             ctc: match setup {
-                Some(setup) if setup.adapter.get_info().vendor == 0x8086 => Head::Tiled(Box::new(
-                    fast::ctc::Projection::load(&r, setup, precision == Precision::Fp16)?,
-                )),
+                Some(setup) if matches!(setup.adapter.get_info().vendor, 0x8086 | 0x10de) => {
+                    Head::Tiled(Box::new(fast::ctc::Projection::load(
+                        &r,
+                        setup,
+                        precision == Precision::Fp16,
+                    )?))
+                }
                 _ => Head::Burn(Box::new(r.linear("ctc.ctc_lo", 512, VOCAB)?)),
             },
             embedding: r.values("embed.weight", &[16, INPUT])?,
@@ -343,15 +347,7 @@ impl Model {
         })
     }
 
-    fn run(
-        &self,
-        features: &Features,
-        language: Language,
-        itn: bool,
-        mut trace: Option<&mut Trace<'_>>,
-        candidates: Option<&mut Vec<usize>>,
-        mark: &mut impl FnMut(&'static str) -> Result<()>,
-    ) -> Result<Matrix> {
+    fn prepare(&self, features: &Features, language: Language, itn: bool) -> Result<Vec<f32>> {
         ensure!(
             features.frames > 0 && features.frames.checked_mul(INPUT) == Some(features.data.len()),
             "expected nonempty [T,560] input"
@@ -367,6 +363,27 @@ impl Model {
         }
         input.extend_from_slice(&features.data);
         encode_positions(&mut input);
+        Ok(input)
+    }
+    /// Whether Intel subgroup projections accumulate in half precision.
+    pub fn subgroup_fp16(&self) -> bool {
+        self.fast.as_ref().is_some_and(|f| f.subgroup)
+    }
+    /// Normal prediction reads only the final frame IDs on this path.
+    pub fn resident(&self) -> bool {
+        matches!(self.ctc, Head::Tiled(_))
+    }
+
+    fn run(
+        &self,
+        features: &Features,
+        language: Language,
+        itn: bool,
+        mut trace: Option<&mut Trace<'_>>,
+        mark: &mut impl FnMut(&'static str) -> Result<()>,
+    ) -> Result<Matrix> {
+        let input = self.prepare(features, language, itn)?;
+        let t = features.frames + 4;
         let mut x = if let Some(encoder) = &self.fast {
             if let Some(f) = trace.as_mut() {
                 f(
@@ -444,13 +461,7 @@ impl Model {
         mark("tp_norm_cast")?;
         let y = match &self.ctc {
             Head::Burn(proj) => proj.apply(h),
-            Head::Tiled(proj) => {
-                let (scores, indices) = proj.apply(h, candidates.is_some())?;
-                if let Some(c) = candidates {
-                    *c = indices;
-                }
-                scores
-            }
+            Head::Tiled(proj) => proj.apply(h)?,
         };
         mark("ctc")?;
         if let Some(f) = trace.as_mut() {
@@ -473,10 +484,16 @@ impl Model {
         itn: bool,
         mark: &mut impl FnMut(&'static str) -> Result<()>,
     ) -> Result<Vec<usize>> {
-        let mut candidates = Vec::new();
-        let logits = self.run(x, language, itn, None, Some(&mut candidates), mark)?;
+        if let (Some(encoder), Head::Tiled(head)) = (&self.fast, &self.ctc) {
+            let input = self.prepare(x, language, itn)?;
+            mark("conditioning")?;
+            let ids = encoder.predict(&input, head)?;
+            mark("resident_encoder_ctc_ids")?;
+            return Ok(ids);
+        }
+        let logits = self.run(x, language, itn, None, mark)?;
         let width = logits.dims()[1];
-        if self.dtype == FloatDType::F16 && candidates.is_empty() {
+        if self.dtype == FloatDType::F16 {
             ensure!(
                 logits.clone().is_finite().all().try_into_scalar::<bool>()?,
                 "non-finite FP16 logits, retry with FP32"
@@ -491,22 +508,12 @@ impl Model {
             ids.iter().all(|&id| (0..width as i32).contains(&id)),
             "invalid argmax"
         );
-        Ok(ids
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                if candidates.is_empty() {
-                    v as usize
-                } else {
-                    candidates[i * width + v as usize]
-                }
-            })
-            .collect())
+        Ok(ids.into_iter().map(|v| v as usize).collect())
     }
 
     pub fn forward(&self, x: &Features, language: Language, itn: bool) -> Result<Logits> {
         let data = self
-            .run(x, language, itn, None, None, &mut |_| Ok(()))?
+            .run(x, language, itn, None, &mut |_| Ok(()))?
             .try_into_vec_as::<f32>()?;
         ensure!(data.iter().all(|x| x.is_finite()), "nonfinite logits");
         Ok(Logits {
@@ -524,7 +531,7 @@ impl Model {
         itn: bool,
         mut observe: impl FnMut(&str, &Matrix) -> Result<()>,
     ) -> Result<()> {
-        let _ = self.run(x, language, itn, Some(&mut observe), None, &mut |_| Ok(()))?;
+        let _ = self.run(x, language, itn, Some(&mut observe), &mut |_| Ok(()))?;
         Ok(())
     }
 }

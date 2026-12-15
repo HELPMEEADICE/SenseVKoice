@@ -2,7 +2,11 @@
 
 2026-12-16，Windows x86-64，Intel Core i9-14900HX，MSYS2 UCRT64 Rust 1.100.0 stable。
 
-## Vulkan 优化
+## Intel 子组与常驻推理
+
+ffn 负责子组投影与累加实验，memory 负责协作矩阵核查和权重排布测量，resident 负责直接消费隐藏状态的归一化、CTC 与两级归约。主工程集成注意力优化、精度策略、单次提交、回归测试和交替基准。详见[实测](performance/ROUND3.md)。
+
+## Vulkan 初次优化
 
 profile 负责原始逐算子测量，intel 负责分块投影和微基准，nvidia 负责设备共享与预打包。我在主工程集成整网 WGSL、Intel CTC、按厂商选择分块及真实模型回归。详见[复测](performance/OPTIMIZATION.md)。
 
@@ -22,7 +26,7 @@ profile 负责原始逐算子测量，intel 负责分块投影和微基准，nvi
 - 35 秒重复音频通过分段和合并路径，边界处可见断句偏差。benchmark --all-devices 单进程复测五种配置均返回实际设备与一致文本。
 - [多语言与逐层对齐](ACCURACY.md)、[内存采样](performance/MEMORY.md)和[端到端对比](BENCHMARK.md)。
 - C ABI 通过 ctypes 加载 DLL，PyO3 通过 CPython 3.11 加载重命名的扩展模块。两者在真实中文 WAV 上得到相同文本和 NVIDIA Vulkan FP32 标记。
-- cargo fmt --all --check、cargo check --workspace、cargo clippy --workspace --all-targets、cargo test --workspace、cargo build --release 全部通过。常规 16 项测试通过。独立执行 5 项依赖本地资源的测试也通过，覆盖实际音频对齐、词表、参考 logits、CPU 回退与双 GPU 变长模型复用。后续 FP16 修复额外通过中韩逐层复测。
+- cargo fmt --all --check、cargo check --workspace、cargo clippy --workspace --all-targets、cargo test --workspace、cargo build --release 全部通过。常规 17 项测试通过。独立执行 6 项依赖本地资源的测试也通过，覆盖实际音频对齐、词表、参考 logits、CPU 回退、CTC 归约和双 GPU 变长模型复用。后续 FP16 修复额外通过中韩逐层复测。
 - Windows GNU 上修复了 MinGW 丢弃注册表的链接问题。机器上 rustup 默认指向缺少链接器的 MSVC。验收时将 RUSTUP_TOOLCHAIN 指向当前 MSYS2 UCRT64 工具链以保证 Clippy 与 Cargo 一致。没有更改系统默认工具链。
 
 ## 已实现，仍需实机验证

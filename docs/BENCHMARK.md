@@ -1,6 +1,6 @@
 # CPU 与 Vulkan 实测
 
-**下表为优化前基线。** 当前默认实现见 [WGSL 优化前后对照和完整复测](performance/OPTIMIZATION.md)。
+**下表为优化前基线。** 上一版见 [WGSL 初次优化](performance/OPTIMIZATION.md)，当前默认实现见 [Intel 子组和常驻 CTC 基准](performance/ROUND3.md)。
 
 Windows x86-64，Core i9-14900HX，Intel RaptorLake-S Mobile 核显与 NVIDIA RTX 5080 Laptop。硬件编号和驱动见[设备清单](performance/results/devices.json)。使用同一套 16 kHz PCM16 WAV。取官方中文样本前 5 秒，另将样本重复并截取 10 秒。截断会改变语境，此处仅测吞吐量。
 

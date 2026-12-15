@@ -43,6 +43,12 @@ fn vulkan_plan_reuse() -> anyhow::Result<()> {
         let first = r.transcribe_file(dir.join("zh.wav"))?;
         assert_eq!(first.backend, "vulkan");
         assert_eq!(first.encoder, "wgsl");
+        if matches!(adapter.vendor_id, 0x8086 | 0x10de) {
+            assert!(first.resident);
+        }
+        if adapter.vendor_id != 0x8086 {
+            assert!(!first.subgroup_fp16);
+        }
         assert_eq!(first.text, "开放时间早上9点至下午5点。");
         for samples in [400, 16000, 16000] {
             r.transcribe_pcm(&vec![0.0; samples], 16000)?;

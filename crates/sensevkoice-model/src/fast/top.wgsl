@@ -6,14 +6,14 @@ var<workgroup> candidates:array<vec2f,64>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let index=group.x*64u+lane;
-    var best=vec2f(-3.402823e38,25055.0);
+    var best=vec2f(bitcast<f32>(0xff7fffffu),25055.0);
     if(index<6264u){
         let v=vec4f(logits[group.y*6264u+index]);
         for(var i=0u;i<4u;i++){
             let token=index*4u+i;
             if(token<25055u){
                 if((bitcast<u32>(v[i])&0x7f800000u)==0x7f800000u){best=vec2f(0.0,-1.0);break;}
-                if(v[i]>best.x){best=vec2f(v[i],f32(token));}
+                if(v[i]>best.x || best.y==25055.0){best=vec2f(v[i],f32(token));}
             }
         }
     }

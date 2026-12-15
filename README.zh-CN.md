@@ -30,7 +30,9 @@ python tools/convert/convert.py models/sensevoice-small
 
 默认启用共享 Burn 设备的 WGSL 编码器。识别 JSON 中的 encoder 字段显示 wgsl 或 burn。可在模型转换后运行 `python tools/pack/pack.py models/sensevoice-small` 生成可选的混合精度权重，加快 FP16 加载。建议保留原始 FP32 文件供 CPU 回退。修改模型后应删除旧的混合精度文件并重新生成。
 
-在 PowerShell 中设置 `$env:SVK_BURN_ONLY='1'` 可在新建识别器时恢复通用 Burn 路径。用 `Remove-Item Env:SVK_BURN_ONLY` 恢复默认。详见[优化前后实测](docs/performance/OPTIMIZATION.md)。
+在 PowerShell 中设置 `$env:SVK_BURN_ONLY='1'` 可在新建识别器时恢复通用 Burn 路径。用 `Remove-Item Env:SVK_BURN_ONLY` 恢复默认。详见[最新性能和精度实测](docs/performance/ROUND3.md)。
+
+普通转写的 JSON 中，`resident: true` 表示编码器至 CTC 归约的中间结果留在 GPU，每段只读回最终帧 ID。`subgroup_fp16: true` 表示使用 Intel 子组半精度投影。若需要降低累加误差，在构建识别器前设置 `$env:SVK_WIDE_ACCUM='1'`，仍保留半精度权重和设备端 CTC。用 `Remove-Item Env:SVK_WIDE_ACCUM` 恢复默认。
 
 ## 集成和验收
 

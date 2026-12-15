@@ -1,0 +1,71 @@
+{
+  "different_token_runs": 0,
+  "first": {
+    "audio_duration_ms": 5000.0,
+    "backend": "vulkan",
+    "decoding_ms": 0.007700000000000001,
+    "device": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "emotion": "NEUTRAL",
+    "encoder": "wgsl",
+    "events": [
+      "Speech"
+    ],
+    "fallback_reason": null,
+    "inference_ms": 127.33120000000001,
+    "language": "zh",
+    "precision": "fp16",
+    "preprocessing_ms": 1.4749999999999999,
+    "real_time_factor": 0.025762980000000005,
+    "resident": true,
+    "subgroup_fp16": false,
+    "text": "开饭时间早上9点至下午5点。",
+    "tokens": [
+      24884,
+      25004,
+      24993,
+      25016,
+      12227,
+      19359,
+      13161,
+      18926,
+      13153,
+      9931,
+      9699,
+      14487,
+      16535,
+      9932,
+      10686,
+      9695,
+      14487,
+      9729
+    ],
+    "total_ms": 128.81490000000002
+  },
+  "inference": {
+    "mean_ms": 30.257076666666663,
+    "p50_ms": 30.1969,
+    "p95_ms": 31.087500000000002,
+    "p99_ms": 32.0926
+  },
+  "iterations": 30,
+  "memory_pool": {
+    "bytes_in_use": 8192,
+    "bytes_padding": 0,
+    "bytes_reserved": 8388608,
+    "wgsl_bytes": 480075672
+  },
+  "model_load_ms": 866.1029,
+  "real_time_factor": 0.006348377333333333,
+  "requested_precision": "fp16",
+  "shader_init_ms": null,
+  "speed_x": 157.52056746049334,
+  "threads": 4,
+  "total": {
+    "mean_ms": 31.741886666666662,
+    "p50_ms": 31.5929,
+    "p95_ms": 32.7845,
+    "p99_ms": 34.5044
+  },
+  "warmup": 5,
+  "sampled_peak_rss_bytes": 236863488
+}

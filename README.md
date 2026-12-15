@@ -6,7 +6,7 @@ Offline SenseVoice Small inference in Rust. VK stands for Vulkan. One Burn model
 
 ## Vulkan acceleration
 
-The default encoder uses custom WGSL on the same Vulkan device and queue as Burn. Check `encoder` in the JSON result. Set `SVK_BURN_ONLY=1` before creating the recognizer to select the original Burn implementation. Unset the variable to restore WGSL. See the [measurements](docs/performance/OPTIMIZATION.md).
+The default encoder uses custom WGSL on the same Vulkan device and queue as Burn. Check `encoder` in the JSON result. Set `SVK_BURN_ONLY=1` before creating the recognizer to select the original Burn implementation. Unset the variable to restore WGSL. On Intel and NVIDIA, `resident: true` means only the final frame IDs are read back during prediction. When `subgroup_fp16` is true, supported Intel projections accumulate in FP16. Set `SVK_WIDE_ACCUM=1` before creating the recognizer to retain FP32 accumulation with half storage. Unset the variable to restore the faster path. See [performance and parity](docs/performance/ROUND3.md).
 
 After converting the checkpoint, optionally run `python tools/pack/pack.py models/sensevoice-small` for faster mixed-precision loading. Keep the FP32 file for CPU fallback and regenerate the packed copy when replacing weights. See [packing and hashes](docs/performance/NVIDIA.md).
 
