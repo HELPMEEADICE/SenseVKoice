@@ -37,6 +37,7 @@ struct Dispatch {
 }
 struct Plan {
     frames: usize,
+    fused_av: bool,
     input: Buffer,
     zero: Buffer,
     output: Buffer,
@@ -67,6 +68,15 @@ fn prefix(half: bool) -> &'static str {
         "alias V=vec4f;\n"
     }
 }
+// Bucket by length so different plans can reuse the same pipeline.
+fn nvidia_av(frames: usize) -> String {
+    format!(
+        "const CAPACITY = {}u;\n{}",
+        frames.next_power_of_two().max(128),
+        include_str!("av_nv.wgsl")
+    )
+}
+
 impl Encoder {
     pub(super) fn load(r: &Reader<'_>, setup: &WgpuSetup, half: bool, int8: bool) -> Result<Self> {
         let dev = &setup.device;
@@ -194,9 +204,10 @@ impl Encoder {
     ) -> Result<Plan> {
         ensure!(t <= 2048, "sequence too long for fused encoder");
         let dev = &self.setup.device;
+        let info = self.setup.adapter.get_info();
         let mut builder = Builder {
             subgroup: self.subgroup,
-            tile: if self.setup.adapter.get_info().vendor == 0x10de {
+            tile: if info.vendor == 0x10de {
                 matmul::Tile::M16K16
             } else {
                 matmul::Tile::M32K8
@@ -247,14 +258,23 @@ impl Encoder {
         let grid = (t as u32, 1, 1);
         let d = (t as u32).div_ceil(16);
         let sg = self.subgroup;
+        let nv = h && info.vendor == 0x10de;
+        // Both reductions rely on a single, fully active 32-lane subgroup.
+        let warp32 = nv
+            && info.subgroup_min_size == 32
+            && info.subgroup_max_size == 32
+            && dev.features().contains(w::Features::SUBGROUP);
+        let av_nv = warp32.then(|| nvidia_av(t));
         let (qk, qk_grid) = if sg {
             (include_str!("qk_sg.wgsl"), (d, (t as u32).div_ceil(8), 4))
+        } else if nv && dev.limits().max_compute_workgroup_storage_size >= 16384 {
+            (include_str!("qk_nv.wgsl"), (d, d, 4))
         } else {
             (include_str!("qk.wgsl"), (d, d, 4))
         };
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
-                builder.norm(&x, &self.after, &tp, false, grid)?;
+                builder.norm(&x, &self.after, &tp, false, grid, false)?;
             }
             let residual = if i < 50 { &x } else { &tp };
             let (src, normed, k) = if i == 0 {
@@ -262,33 +282,37 @@ impl Encoder {
             } else {
                 (residual, &norm, 512)
             };
-            builder.norm(src, &b.norm1, normed, h, grid)?;
+            builder.norm(src, &b.norm1, normed, h, grid, warp32 && k == 512)?;
             builder.projection(normed, &b.qkv, &qkv, (t, k, 1536), h, scratch.as_ref())?;
             builder.kernel(qk, h, &[&qkv, &scores], qk_grid)?;
-            builder.kernel(
-                if sg {
-                    include_str!("softmax8.wgsl")
-                } else {
-                    include_str!("softmax.wgsl")
-                },
-                false,
-                &[&scores],
-                (4 * t as u32, 1, 1),
-            )?;
-            builder.kernel(
-                if sg {
-                    include_str!("av_sg.wgsl")
-                } else {
-                    include_str!("av.wgsl")
-                },
-                h,
-                &[&qkv, &scores, &att],
-                if sg {
-                    (8, (t as u32).div_ceil(8), 1)
-                } else {
-                    (4, (t as u32).div_ceil(4), 1)
-                },
-            )?;
+            if let Some(av) = &av_nv {
+                builder.kernel(av, h, &[&qkv, &scores, &att], (4, t as u32, 1))?;
+            } else {
+                builder.kernel(
+                    if sg {
+                        include_str!("softmax8.wgsl")
+                    } else {
+                        include_str!("softmax.wgsl")
+                    },
+                    false,
+                    &[&scores],
+                    (4 * t as u32, 1, 1),
+                )?;
+                builder.kernel(
+                    if sg {
+                        include_str!("av_sg.wgsl")
+                    } else {
+                        include_str!("av.wgsl")
+                    },
+                    h,
+                    &[&qkv, &scores, &att],
+                    if sg {
+                        (8, (t as u32).div_ceil(8), 1)
+                    } else {
+                        (4, (t as u32).div_ceil(4), 1)
+                    },
+                )?;
+            }
             builder.projection(&att, &b.out, &context, (t, 512, 512), h, scratch.as_ref())?;
             builder.capture("attention", i, &context, h);
             builder.kernel(
@@ -303,13 +327,14 @@ impl Encoder {
             } else {
                 (&norm, &wide, &att, h)
             };
-            builder.norm(residual, &b.norm2, a, fp, grid)?;
+            builder.norm(residual, &b.norm2, a, fp, grid, warp32 && fp)?;
             builder.projection(a, &b.up, big, (t, 512, 2048), fp, scratch.as_ref())?;
             builder.projection(big, &b.down, down, (t, 2048, 512), fp, scratch.as_ref())?;
             builder.kernel(include_str!("add.wgsl"), fp, &[down, residual], grid)?;
             builder.capture("layer", i, residual, false);
         }
         Ok(Plan {
+            fused_av: warp32,
             frames: t,
             input,
             zero: x,
@@ -450,9 +475,14 @@ impl Builder<'_> {
         out: &Buffer,
         h: bool,
         g: Grid,
+        warp32: bool,
     ) -> Result<()> {
         self.kernel(
-            include_str!("norm.wgsl"),
+            if warp32 {
+                include_str!("norm_nv.wgsl")
+            } else {
+                include_str!("norm.wgsl")
+            },
             h,
             &[x, &pair[0], &pair[1], out],
             g,
@@ -475,10 +505,21 @@ impl Builder<'_> {
                 ffn::grid(t, n),
             );
         }
+        // At 87 frames a 16-row tile launches only 48 groups for N=512.
+        // Halve the row count and double the K step for these projections.
+        let tile = if matches!(self.tile, matmul::Tile::M16K16)
+            && half
+            && n == 512
+            && k.is_multiple_of(32)
+        {
+            matmul::Tile::M8K32
+        } else {
+            self.tile
+        };
         self.dispatch(
-            self.tile.shader(k, n, half, relu),
+            tile.shader(k, n, half, relu),
             &[x, &pair[0], &pair[1], out],
-            self.tile.grid(t, n),
+            tile.grid(t, n),
         )
     }
     fn kernel(&mut self, shader: &str, h: bool, bufs: &[&Buffer], grid: Grid) -> Result<()> {
@@ -529,4 +570,81 @@ impl Builder<'_> {
         });
         Ok(())
     }
+}
+
+// Cover partial query/key tiles, partial warps and the next softmax scratch tier.
+#[test]
+#[ignore = "requires NVIDIA Vulkan FP16 with 32-lane subgroups"]
+fn nvidia_attention_matches_generic() -> Result<()> {
+    use sensevkoice_core::{Device, Precision};
+    let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
+    let dev = &gpu.setup.device;
+    let mut pipelines = HashMap::new();
+    for t in [1u32, 17, 87, 129, 257] {
+        let data: Vec<u16> = (0..t * 1536)
+            .map(|i| half::f16::from_f32(((i * 71 % 251) as f32 - 125.) / 128.).to_bits())
+            .collect();
+        let qkv = dev.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&data),
+            usage: U::STORAGE,
+        });
+        let alloc = |size, usage| {
+            dev.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let scores = alloc(u64::from(t * t * 16), U::STORAGE);
+        let att = alloc(u64::from(t * 1024), U::STORAGE | U::COPY_SRC);
+        let staging = alloc(att.size(), U::MAP_READ | U::COPY_DST);
+        let mut run = |nv: bool| -> Result<Vec<f32>> {
+            let mut builder = Builder {
+                subgroup: false,
+                tile: matmul::Tile::M16K16,
+                dev,
+                pipelines: &mut pipelines,
+                ops: vec![],
+                captures: vec![],
+                trace: false,
+            };
+            let d = t.div_ceil(16);
+            let qk = if nv {
+                include_str!("qk_nv.wgsl")
+            } else {
+                include_str!("qk.wgsl")
+            };
+            builder.kernel(qk, true, &[&qkv, &scores], (d, d, 4))?;
+            let buffers = [&qkv, &scores, &att];
+            if nv {
+                builder.kernel(&nvidia_av(t as usize), true, &buffers, (4, t, 1))?;
+            } else {
+                builder.kernel(
+                    include_str!("softmax.wgsl"),
+                    false,
+                    &[&scores],
+                    (4 * t, 1, 1),
+                )?;
+                builder.kernel(
+                    include_str!("av.wgsl"),
+                    true,
+                    &buffers,
+                    (4, t.div_ceil(4), 1),
+                )?;
+            }
+            let mut cmd = dev.create_command_encoder(&Default::default());
+            encode(&mut cmd, &builder.ops);
+            cmd.copy_buffer_to_buffer(&att, 0, &staging, 0, att.size());
+            gpu.setup.queue.submit([cmd.finish()]);
+            read(dev, &staging, att.size(), true)
+        };
+        let expected = run(false)?;
+        let actual = run(true)?;
+        for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+            assert_eq!(*a, b, "frames={t}, index={i}");
+        }
+    }
+    Ok(())
 }

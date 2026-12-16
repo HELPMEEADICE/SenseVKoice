@@ -1,17 +1,20 @@
 //! Vulkan row-major projections with fused bias and optional ReLU.
 //! A 16 × 4 workgroup stages 256 elements of A per K step. NVIDIA uses
-//! 16 × 16 and Intel uses 32 × 8. Both reuse 64 output columns and FP32 sums.
+//! 8 × 32 for narrow FP16 projections and 16 × 16 otherwise. Intel uses 32 × 8.
+//! All tiles reuse 64 output columns and accumulate in FP32.
 //! Bind A at exact length and pad N to a multiple of 4.
 #[derive(Clone, Copy)]
 pub enum Tile {
     M32K8,
     M16K16,
+    M8K32,
 }
 impl Tile {
     fn rows(self) -> usize {
         match self {
             Self::M32K8 => 8,
             Self::M16K16 => 4,
+            Self::M8K32 => 2,
         }
     }
     pub fn grid(self, m: usize, n: usize) -> (u32, u32, u32) {
@@ -113,6 +116,8 @@ mod tests {
 
     #[test]
     fn grid_covers_partial_tiles() {
+        assert_eq!(Tile::M8K32.grid(87, 512), (8, 11, 1));
+        assert_eq!(Tile::M8K32.grid(171, 512), (8, 22, 1));
         assert_eq!(Tile::M16K16.grid(87, 2048), (32, 6, 1));
         assert_eq!(Tile::M32K8.grid(32, 64), (1, 1, 1));
         assert_eq!(Tile::M32K8.grid(87, 2048), (32, 3, 1));

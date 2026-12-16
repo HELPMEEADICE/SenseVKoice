@@ -46,3 +46,7 @@ Windows x86-64，Core i9-14900HX，Intel RaptorLake-S Mobile 核显与 NVIDIA RT
 ## Intel 混合 INT8
 
 [第四轮](performance/ROUND4.md)提供同机交替结果、每次耗时及内存报告。
+
+## NVIDIA Vulkan FP16
+
+[第五轮](performance/ROUND5.md)记录 RTX 5080 Laptop 上 5、10 和 35 秒音频的交替测试与逐层验证。

@@ -16,3 +16,13 @@ python tools/bench/report.py
 ```
 
 The suite calls a fresh CLI process per combination. Windows samples peak working set every 50 ms. Linux samples current RSS and keeps the maximum. The CLI reports allocator statistics where supported. WDDM counters are sampled in a separate run to avoid distorting timing. See [Vulkan](../../docs/performance/VULKAN.md).
+
+## Compare two NVIDIA builds
+
+Save both release executables under separate paths. Use a fresh output filename for each comparison.
+
+```sh
+python tools/bench/paired.py scratch/before.exe scratch/after.exe scratch/nv5.jsonl --device NVIDIA --input scratch/5.wav --precision fp16 --pairs 4 --warmup 5 --iterations 30 --verify
+```
+
+Each pair runs both executables in alternating order. The summary shows the median of each build's per-process percentiles and the median percentage reduction across pairs. Positive reductions mean lower latency. The JSONL retains startup costs and the full CLI reports. With `--verify`, each process must use the same device and match the first baseline's audio duration, tokens, text, language, emotion and events. The script also rejects reported fallback and token changes during measured iterations.

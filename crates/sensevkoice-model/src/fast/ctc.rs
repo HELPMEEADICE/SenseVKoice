@@ -173,7 +173,7 @@ impl Projection {
             trace: false,
         };
         if let Some(x) = hidden {
-            b.norm(x, &self.norm, &input, self.half, (rows as u32, 1, 1))?;
+            b.norm(x, &self.norm, &input, self.half, (rows as u32, 1, 1), false)?;
         }
         let tmp = self.weights.scales.as_ref().map(|_| {
             let narrow = alloc(rows * 512, U::STORAGE);

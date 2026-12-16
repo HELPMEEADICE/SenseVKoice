@@ -3,6 +3,7 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+from statistics import median
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('before')
@@ -12,15 +13,23 @@ parser.add_argument('--device', default='NVIDIA')
 parser.add_argument('--precision', default='fp16')
 parser.add_argument('--input', default='scratch/5.wav')
 parser.add_argument('--pairs', type=int, default=3)
+parser.add_argument('--warmup', type=int, default=5)
+parser.add_argument('--iterations', type=int, default=30)
+parser.add_argument('--verify', action='store_true',
+                    help='require stable tokens and matching recognition on the same GPU')
 parser.add_argument('--intel-int8',action='store_true')
 args = parser.parse_args()
+if args.pairs < 1 or args.warmup < 0 or not 1 <= args.iterations <= 100000:
+    parser.error('require pairs >= 1, warmup >= 0 and iterations in 1..100000')
+reference = None
+results = {'before': [], 'after': []}
 with args.output.open('x',encoding='utf-8') as stream:
     for pair in range(args.pairs):
         builds = [('before',args.before),('after',args.after)]
         for label, exe in builds[::(-1 if pair%2 else 1)]:
             cmd = [exe,'benchmark','--backend','vulkan','--device',args.device,
-                   '--precision',args.precision,'--input',args.input,'--warmup','5',
-                   '--iterations','30','--json']
+                   '--precision',args.precision,'--input',args.input,'--warmup',str(args.warmup),
+                   '--iterations',str(args.iterations),'--json']
             if args.intel_int8 and label=="after": cmd.append("--intel-int8")
             data = json.loads(subprocess.check_output(cmd))
             first = data["first"]
@@ -30,3 +39,22 @@ with args.output.open('x',encoding='utf-8') as stream:
             print(pair,label,data['model_load_ms'],first['inference_ms'],data['inference'],flush=True)
             print(json.dumps(dict(pair=pair,build=label,result=data),ensure_ascii=False),
                   file=stream,flush=True)
+            if args.verify:
+                if data['different_token_runs'] or first.get('fallback_reason'):
+                    raise RuntimeError(f'pair {pair} {label}: unstable tokens or fallback')
+                if reference is None:
+                    reference = first
+                fields = ('device', 'audio_duration_ms', 'tokens', 'text', 'language', 'emotion', 'events')
+                changed = [key for key in fields if first[key] != reference[key]]
+                if changed:
+                    raise RuntimeError(f'pair {pair} {label}: mismatch in {changed}')
+            results[label].append({stage: data[stage] for stage in ('inference', 'total')})
+
+for stage in ('inference', 'total'):
+    for metric in ('p50_ms', 'p95_ms'):
+        before = [run[stage][metric] for run in results['before']]
+        after = [run[stage][metric] for run in results['after']]
+        savings = [100 * (1 - b/a) for a, b in zip(before, after)]
+        print(f'{stage} {metric}: medians {median(before):.3f} -> {median(after):.3f}, '
+              f'median paired reduction {median(savings):+.2f}%, '
+              f'faster in {sum(x > 0 for x in savings)}/{args.pairs} pairs')

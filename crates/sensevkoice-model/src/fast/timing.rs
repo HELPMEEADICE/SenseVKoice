@@ -80,6 +80,13 @@ impl Encoder {
                 labels.push("after_norm");
             }
             for name in names {
+                if plan.fused_av && name == "softmax" {
+                    continue;
+                }
+                if plan.fused_av && name == "av" {
+                    labels.push("softmax_av");
+                    continue;
+                }
                 let q = match name {
                     "qkv" => Some(&b.qkv),
                     "output" => Some(&b.out),
