@@ -18,6 +18,7 @@ mod dot8;
 mod ffn;
 #[path = "../intel/matmul.rs"]
 mod matmul;
+mod nv_gemm;
 mod quant;
 mod timing;
 
@@ -267,7 +268,7 @@ impl Encoder {
         let av_nv = warp32.then(|| nvidia_av(t));
         let (qk, qk_grid) = if sg {
             (include_str!("qk_sg.wgsl"), (d, (t as u32).div_ceil(8), 4))
-        } else if nv && dev.limits().max_compute_workgroup_storage_size >= 16384 {
+        } else if nv && dev.limits().max_compute_workgroup_storage_size >= 2 * 528 * 8 {
             (include_str!("qk_nv.wgsl"), (d, d, 4))
         } else {
             (include_str!("qk.wgsl"), (d, d, 4))
@@ -503,6 +504,16 @@ impl Builder<'_> {
                 ffn::shader(k, n, relu),
                 &[x, &pair[0], &pair[1], out],
                 ffn::grid(t, n),
+            );
+        }
+        if half
+            && matches!(self.tile, matmul::Tile::M16K16)
+            && nv_gemm::supports(k, n, self.dev.limits().max_compute_workgroup_storage_size)
+        {
+            return self.dispatch(
+                nv_gemm::shader(k, n, relu),
+                &[x, &pair[0], &pair[1], out],
+                nv_gemm::grid(t, n),
             );
         }
         // At 87 frames a 16-row tile launches only 48 groups for N=512.
