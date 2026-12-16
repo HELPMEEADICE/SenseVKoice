@@ -15,6 +15,7 @@ sensevkoice-core = { path = "crates/sensevkoice-core" }
 
 [profile.dev]
 debug = 0
+incremental = false
 
 [profile.test]
 debug = 0
