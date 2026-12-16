@@ -39,6 +39,7 @@ struct Dispatch {
 struct Plan {
     frames: usize,
     fused_av: bool,
+    fused_down: bool,
     input: Buffer,
     zero: Buffer,
     output: Buffer,
@@ -69,6 +70,17 @@ fn prefix(half: bool) -> &'static str {
         "alias V=vec4f;\n"
     }
 }
+// Short sequences need more independent groups to occupy the GPU.
+fn nvidia_qk(t: u32) -> (&'static str, Grid) {
+    let (shader, tile) = if t <= 128 {
+        (include_str!("qk_nv_short.wgsl"), 8)
+    } else {
+        (include_str!("qk_nv.wgsl"), 16)
+    };
+    let d = t.div_ceil(tile);
+    (shader, (d, d, 4))
+}
+
 // Bucket by length so different plans can reuse the same pipeline.
 fn nvidia_av(frames: usize) -> String {
     format!(
@@ -265,11 +277,13 @@ impl Encoder {
             && info.subgroup_min_size == 32
             && info.subgroup_max_size == 32
             && dev.features().contains(w::Features::SUBGROUP);
+        let fused_down =
+            nv && nv_gemm::supports(2048, 512, dev.limits().max_compute_workgroup_storage_size);
         let av_nv = warp32.then(|| nvidia_av(t));
         let (qk, qk_grid) = if sg {
             (include_str!("qk_sg.wgsl"), (d, (t as u32).div_ceil(8), 4))
         } else if nv && dev.limits().max_compute_workgroup_storage_size >= 2 * 528 * 8 {
-            (include_str!("qk_nv.wgsl"), (d, d, 4))
+            nvidia_qk(t as u32)
         } else {
             (include_str!("qk.wgsl"), (d, d, 4))
         };
@@ -330,12 +344,21 @@ impl Encoder {
             };
             builder.norm(residual, &b.norm2, a, fp, grid, warp32 && fp)?;
             builder.projection(a, &b.up, big, (t, 512, 2048), fp, scratch.as_ref())?;
-            builder.projection(big, &b.down, down, (t, 2048, 512), fp, scratch.as_ref())?;
-            builder.kernel(include_str!("add.wgsl"), fp, &[down, residual], grid)?;
+            if fused_down && fp {
+                builder.dispatch(
+                    nv_gemm::down_residual(),
+                    &[big, &b.down.pair[0], &b.down.pair[1], residual],
+                    nv_gemm::grid(t, 512),
+                )?;
+            } else {
+                builder.projection(big, &b.down, down, (t, 2048, 512), fp, scratch.as_ref())?;
+                builder.kernel(include_str!("add.wgsl"), fp, &[down, residual], grid)?;
+            }
             builder.capture("layer", i, residual, false);
         }
         Ok(Plan {
             fused_av: warp32,
+            fused_down,
             frames: t,
             input,
             zero: x,
@@ -591,7 +614,7 @@ fn nvidia_attention_matches_generic() -> Result<()> {
     let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
     let dev = &gpu.setup.device;
     let mut pipelines = HashMap::new();
-    for t in [1u32, 17, 87, 129, 257] {
+    for t in [1u32, 17, 87, 128, 129, 257] {
         let data: Vec<u16> = (0..t * 1536)
             .map(|i| half::f16::from_f32(((i * 71 % 251) as f32 - 125.) / 128.).to_bits())
             .collect();
@@ -622,12 +645,12 @@ fn nvidia_attention_matches_generic() -> Result<()> {
                 trace: false,
             };
             let d = t.div_ceil(16);
-            let qk = if nv {
-                include_str!("qk_nv.wgsl")
+            let (qk, grid) = if nv {
+                nvidia_qk(t)
             } else {
-                include_str!("qk.wgsl")
+                (include_str!("qk.wgsl"), (d, d, 4))
             };
-            builder.kernel(qk, true, &[&qkv, &scores], (d, d, 4))?;
+            builder.kernel(qk, true, &[&qkv, &scores], grid)?;
             let buffers = [&qkv, &scores, &att];
             if nv {
                 builder.kernel(&nvidia_av(t as usize), true, &buffers, (4, t, 1))?;

@@ -264,7 +264,7 @@ impl Recognizer {
         for range in ranges {
             ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
             let t = Instant::now();
-            let features = self.frontend.extract(&pcm[range])?;
+            let features = self.pool.install(|| self.frontend.extract(&pcm[range]))?;
             prep += t.elapsed();
             let t = Instant::now();
             let predict = |s: &Session| guarded(|| s.model.predict(&features, c.language, c.itn));

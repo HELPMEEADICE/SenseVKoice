@@ -8,21 +8,29 @@ fn rows(n: usize) -> usize {
 }
 
 // Each slot holds 64 vec4f for A and K-step × 16 vec4f for B.
-// Exclude the 560-wide first projection and padded CTC (partial tile).
+// K must contain complete pairs of tiles. The first 560-wide projection stays generic.
 pub(super) fn supports(k: usize, n: usize, shared_bytes: u32) -> bool {
     let required = if n == 512 { 18_432 } else { 10_240 };
-    matches!((k, n), (512, 512 | 1536 | 2048) | (2048, 512)) && shared_bytes >= required
+    matches!((k, n), (512, 512 | 1536 | 2048 | 25056) | (2048, 512)) && shared_bytes >= required
 }
 
 pub(super) fn grid(t: usize, n: usize) -> (u32, u32, u32) {
-    ((n / 64) as u32, t.div_ceil(4 * rows(n)) as u32, 1)
+    (n.div_ceil(64) as u32, t.div_ceil(4 * rows(n)) as u32, 1)
 }
 
 pub(super) fn shader(k: usize, n: usize, relu: bool) -> String {
+    generate(k, n, relu, false)
+}
+
+pub(super) fn down_residual() -> String {
+    generate(2048, 512, false, true)
+}
+
+fn generate(k: usize, n: usize, relu: bool, residual: bool) -> String {
     let rows = rows(n);
     let tile = 4 * rows;
     let step = 16 / rows;
-    debug_assert!(k.is_multiple_of(8 * step) && n.is_multiple_of(64));
+    debug_assert!(k.is_multiple_of(8 * step) && n.is_multiple_of(4));
     let mut s = format!(
         r#"
 enable f16;
@@ -31,7 +39,7 @@ const N4 = {n4}u;
 @group(0) @binding(0) var<storage, read> a: array<vec4h>;
 @group(0) @binding(1) var<storage, read> b: array<vec4h>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4h>;
-@group(0) @binding(3) var<storage, read_write> c: array<vec4h>;
+@group(0) @binding(3) var<storage, read_write> c: array<{output}>;
 var<workgroup> lhs: array<vec4f, 128>;
 var<workgroup> rhs: array<vec4f, {vectors}>;
 
@@ -44,8 +52,15 @@ fn main(@builtin(global_invocation_id) id: vec3u,
     let j = id.x;
     let m = arrayLength(&a) / K4;
     let ai = min(wid.y * {tile}u + lane / {step}u, m - 1u) * K4 + lane % {step}u;
-    let bj = lid.y * N4 + j;
+    let bj = lid.y * N4 + {column};
 "#,
+        output = if residual { "vec4f" } else { "vec4h" },
+        // All invocations must reach the barriers, including the CTC tail.
+        column = if n.is_multiple_of(64) {
+            "j"
+        } else {
+            "min(j, N4 - 1u)"
+        },
         k4 = k / 4,
         n4 = n / 4,
         vectors = step * 128,
@@ -113,16 +128,26 @@ fn main(@builtin(global_invocation_id) id: vec3u,
         }
         s += "        }\n";
     }
-    s += "    }\n    let beta = vec4f(bias[j]);\n";
+    s += "    }\n";
+    if !n.is_multiple_of(64) {
+        s += "    if (j >= N4) { return; }\n";
+    }
+    s += "    let beta = vec4f(bias[j]);\n";
     for r in 0..rows {
         let v = if relu {
             format!("max(acc{r} + beta, vec4f(0.0))")
         } else {
             format!("acc{r} + beta")
         };
+        // Preserve the FP16 rounding of the original intermediate buffer.
+        let store = if residual {
+            format!("+= vec4f(vec4h({v}))")
+        } else {
+            format!("= vec4h({v})")
+        };
         writeln!(
             s,
-            "    if (i + {r}u < m) {{ c[(i + {r}u) * N4 + j] = vec4h({v}); }}"
+            "    if (i + {r}u < m) {{ c[(i + {r}u) * N4 + j] {store}; }}"
         )
         .unwrap();
     }
@@ -145,7 +170,8 @@ mod tests {
         assert!(supports(2048, 512, 18432));
         assert!(!supports(2048, 512, 18431));
         assert!(!supports(560, 1536, 32768));
-        assert!(!supports(512, 25056, 32768));
+        assert!(supports(512, 25056, 32768));
+        assert_eq!(grid(87, 25056), (392, 6, 1));
     }
 
     #[test]
@@ -165,7 +191,13 @@ mod tests {
             })
         };
         let m = 17;
-        for (k, n) in [(512, 1536), (512, 512), (512, 2048), (2048, 512)] {
+        for (k, n) in [
+            (512, 1536),
+            (512, 512),
+            (512, 2048),
+            (2048, 512),
+            (512, 25056),
+        ] {
             assert!(supports(
                 k,
                 n,
@@ -173,16 +205,16 @@ mod tests {
             ));
             let x = upload(m * k, 71);
             let pair = [upload(k * n, 37), upload(n, 19)];
-            let alloc = |usage| {
+            let alloc = |bytes, usage| {
                 dev.create_buffer(&w::BufferDescriptor {
                     label: None,
-                    size: (m * n * 2) as u64,
+                    size: (m * n * bytes) as u64,
                     usage,
                     mapped_at_creation: false,
                 })
             };
-            let out = alloc(U::STORAGE | U::COPY_SRC | U::COPY_DST);
-            let stage = alloc(U::COPY_DST | U::MAP_READ);
+            let out = alloc(2, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+            let stage = alloc(2, U::COPY_DST | U::MAP_READ);
             let mut run = |pipelined: bool| -> Result<Vec<f32>> {
                 let mut b = Builder {
                     subgroup: false,
@@ -217,6 +249,34 @@ mod tests {
             let expected = run(false)?;
             for (i, (a, b)) in expected.iter().zip(run(true)?).enumerate() {
                 assert_eq!(*a, b, "K={k}, N={n}, index={i}");
+            }
+            if k == 2048 {
+                // A nonzero FP32 residual exposes both a missing add and a
+                // missing FP16 round-trip in the fused contraction.
+                let initial: Vec<f32> = (0..m * n).map(|i| (i % 53) as f32 / 17.0 - 1.0).collect();
+                let dst = alloc(4, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+                let stage = alloc(4, U::MAP_READ | U::COPY_DST);
+                gpu.setup
+                    .queue
+                    .write_buffer(&dst, 0, bytemuck::cast_slice(&initial));
+                let mut b = Builder {
+                    subgroup: false,
+                    tile: matmul::Tile::M16K16,
+                    dev,
+                    pipelines: &mut pipelines,
+                    ops: vec![],
+                    captures: vec![],
+                    trace: false,
+                };
+                b.dispatch(down_residual(), &[&x, &pair[0], &pair[1], &dst], grid(m, n))?;
+                let mut cmd = dev.create_command_encoder(&Default::default());
+                encode(&mut cmd, &b.ops);
+                cmd.copy_buffer_to_buffer(&dst, 0, &stage, 0, stage.size());
+                gpu.setup.queue.submit([cmd.finish()]);
+                let actual = read(dev, &stage, stage.size(), false)?;
+                for (i, value) in actual.iter().enumerate() {
+                    assert_eq!(*value, initial[i] + expected[i], "fused residual at {i}");
+                }
             }
         }
         Ok(())

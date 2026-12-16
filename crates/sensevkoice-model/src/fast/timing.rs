@@ -87,6 +87,16 @@ impl Encoder {
                     labels.push("softmax_av");
                     continue;
                 }
+                // Layer 49 keeps FP32 projections and the separate add.
+                if plan.fused_down && idx != 49 {
+                    if name == "residual" {
+                        continue;
+                    }
+                    if name == "ffn_down" {
+                        labels.push("ffn_down_residual");
+                        continue;
+                    }
+                }
                 let q = match name {
                     "qkv" => Some(&b.qkv),
                     "output" => Some(&b.out),

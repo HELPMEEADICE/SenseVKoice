@@ -52,3 +52,5 @@ Windows x86-64，Core i9-14900HX，Intel RaptorLake-S Mobile 核显与 NVIDIA RT
 [第五轮](performance/ROUND5.md)记录 RTX 5080 Laptop 上 5、10 和 35 秒音频的交替测试与逐层验证。
 
 [第六轮](performance/ROUND6.md)记录双缓冲投影、注意力优化及 5 秒音频低于 20 ms 的实测比例。
+
+[第七轮](performance/ROUND7.md)记录音频预处理、CTC 和短序列注意力优化，分别报告 5 秒文件的端到端交替测试与连续运行结果。

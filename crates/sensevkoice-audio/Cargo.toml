@@ -9,3 +9,4 @@ anyhow.workspace = true
 sensevkoice-core.workspace = true
 hound = "3.5.1"
 rustfft = "6.4"
+rayon = "1"

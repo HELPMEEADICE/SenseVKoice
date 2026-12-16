@@ -21,10 +21,28 @@ fn read<R: std::io::Read>(mut wav: hound::WavReader<R>) -> Result<Vec<f32>> {
         (hound::SampleFormat::Float, 32) => {
             wav.samples::<f32>().collect::<hound::Result<Vec<_>>>()?
         }
-        (hound::SampleFormat::Int, 16) => wav
-            .samples::<i16>()
-            .map(|x| x.map(|v| v as f32 / 32768.))
-            .collect::<hound::Result<Vec<_>>>()?,
+        (hound::SampleFormat::Int, 16) => {
+            // Have hound check the container width (including extensible WAV)
+            // before decoding the remaining little-endian PCM in bulk.
+            let count = wav.len() as usize;
+            let first = wav.samples::<i16>().next().context("empty PCM")??;
+            let mut reader = wav.into_inner();
+            let mut samples = Vec::with_capacity(count.min(RATE * 60));
+            samples.push(first as f32 / 32768.);
+            let mut bytes = [0; 16384];
+            while samples.len() < count {
+                let n = (count - samples.len()).min(bytes.len() / 2);
+                let data = &mut bytes[..2 * n];
+                reader.read_exact(data)?;
+                samples.extend(
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.),
+                );
+            }
+            samples
+        }
         _ => anyhow::bail!("expected i16 or f32 WAV, got {spec:?}"),
     };
     ensure!(samples.len().is_multiple_of(channels), "partial WAV frame");
@@ -47,7 +65,9 @@ fn read<R: std::io::Read>(mut wav: hound::WavReader<R>) -> Result<Vec<f32>> {
 
 fn validate(pcm: &[f32]) -> Result<()> {
     ensure!(
-        !pcm.is_empty() && pcm.iter().all(|x| x.is_finite() && x.abs() < 1e10),
+        // Ordered comparison rejects NaN and infinity. A non-short-circuit
+        // reduction lets the compiler check several samples at once.
+        !pcm.is_empty() && pcm.iter().fold(true, |ok, x| ok & (x.abs() < 1e10)),
         "empty or invalid PCM"
     );
     Ok(())
@@ -162,6 +182,30 @@ pub fn segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pcm16_block_boundary_and_truncation() -> Result<()> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut bytes,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: RATE as u32,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        let mut expected = Vec::new();
+        for i in 0..8200 {
+            let sample = (i * 71) as i16;
+            writer.write_sample(sample)?;
+            expected.push(sample as f32 / 32768.);
+        }
+        writer.finalize()?;
+        let data = bytes.into_inner();
+        assert_eq!(read(hound::WavReader::new(&data[..])?)?, expected);
+        assert!(read(hound::WavReader::new(&data[..data.len() - 1])?).is_err());
+        Ok(())
+    }
     #[test]
     fn stereo() -> Result<()> {
         let mut bytes = std::io::Cursor::new(Vec::new());

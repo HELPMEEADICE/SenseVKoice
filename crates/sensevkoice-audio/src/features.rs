@@ -1,4 +1,5 @@
 use super::{Context, Path, Result, ensure, validate};
+use rayon::prelude::*;
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use sensevkoice_core::Features;
 use std::{f32::consts::TAU, sync::Arc};
@@ -97,10 +98,31 @@ impl Frontend {
         } else {
             pcm
         };
+        let frames = (pcm.len() - WINDOW) / 160 + 1;
+        let mut out = vec![0.; frames * BINS];
+        // Only borrow a caller's existing pool. Never initialize the global pool
+        // for a standalone Frontend. Each worker keeps its own FFT scratch.
+        if frames >= 128 && rayon::current_thread_index().is_some() {
+            let block = frames.div_ceil(rayon::current_num_threads()).max(64);
+            out.par_chunks_mut(block * BINS)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    self.fbank_block(&pcm[i * block * 160..], dst);
+                });
+        } else {
+            self.fbank_block(pcm, &mut out);
+        }
+        Ok(out)
+    }
+
+    fn fbank_block(&self, pcm: &[f32], out: &mut [f32]) {
         let mut fft = [Complex32::default(); FFT];
         let mut scratch = vec![Complex32::default(); self.fft.get_inplace_scratch_len()];
-        let mut out = Vec::with_capacity(((pcm.len() - WINDOW) / 160 + 1) * BINS);
-        for frame in pcm.windows(WINDOW).step_by(160) {
+        for (frame, bins) in pcm
+            .windows(WINDOW)
+            .step_by(160)
+            .zip(out.chunks_exact_mut(BINS))
+        {
             let mean = frame.iter().sum::<f32>() / WINDOW as f32;
             let mut last = (frame[0] - mean) * 32768.;
             for (i, x) in frame.iter().enumerate() {
@@ -111,12 +133,11 @@ impl Frontend {
             fft[WINDOW..].fill(Complex32::default());
             self.fft.process_with_scratch(&mut fft, &mut scratch);
             let power: [f32; FFT / 2] = std::array::from_fn(|k| fft[k].norm_sqr());
-            for filter in &self.filters {
+            for (bin, filter) in bins.iter_mut().zip(&self.filters) {
                 let energy = filter.iter().map(|&(k, w)| power[k] * w).sum::<f32>();
-                out.push(energy.max(f32::EPSILON).ln());
+                *bin = energy.max(f32::EPSILON).ln();
             }
         }
-        Ok(out)
     }
 }
 
@@ -151,6 +172,18 @@ pub fn padded(features: &Features, frames: usize) -> Result<(Vec<f32>, Vec<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_frames_match_serial() -> Result<()> {
+        let f = Frontend::new(vec![0.; DIM], vec![1.; DIM]);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        let pcm: Vec<f32> = (0..80000)
+            .map(|i| ((i * 17 % 251) as f32 - 125.) / 127.)
+            .collect();
+        let mut expected = vec![0.; 498 * BINS];
+        f.fbank_block(&pcm, &mut expected);
+        assert_eq!(pool.install(|| f.fbank(&pcm))?, expected);
+        Ok(())
+    }
     #[test]
     fn silence_short_padding() -> Result<()> {
         let f = Frontend::new(vec![0.; DIM], vec![1.; DIM]);
