@@ -51,3 +51,12 @@ b226590 docs: publish native runtime, portability and layer agreement results
 e87a93c perf: reuse paired half loads and fuse Intel FFN residual after rounding
 e5431aa perf: specialize Intel quantization width and avoid paired loads on short sequences
 2fca171 fix: preserve Intel half rounding before FP32 residual addition
+a1bd3d4 build: package the selected native release from CARGO_TARGET_DIR
+70492dd docs: report native hardware comparisons, paired retests and outstanding regressions
+79ac717 perf: pack FP32 panels in cache tiles and reuse per-worker checkpoint buffers
+c6dfd43 perf: traverse Intel CTC time tiles before advancing vocabulary panels
+c72055c perf: adapt Intel signed dot product tile height to sequence length
+32c73ad refactor: expose fixed panel width to the CPU packer
+801bbb5 fix: retain Intel INT8 rounding with a single packed K step and limit CTC remapping to wide kernels
+ede1aa2 perf: fuse single-warp NVIDIA attention for at most 32 frames and verify bit equality
+1277d13 test: serialize matched original and native benchmark pairs with idle checks and per-run evidence
