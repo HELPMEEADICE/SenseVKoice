@@ -17,6 +17,8 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--cases", nargs="+", choices=dict(cases()))
     p.add_argument("--legacy", action="store_true", help="original trace lacks tp_norm")
+    p.add_argument("--dump", type=Path, help="directory for instrumented baseline tensor dumps")
+    p.add_argument("--per-case", action="store_true", help="use traces from the matching baseline device")
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     devices = json.loads(args.devices.read_bytes())
@@ -42,11 +44,14 @@ def main():
         for sample in ("audio", "koa"):
             name = f"{key}-{sample}"
             print(name, flush=True)
+            ref = args.references / (name if args.per_case else sample)
+            if args.dump:
+                env["SVK_DUMP"] = str(args.dump / name)
             csv_path = args.output / f"{name}.csv"
             log_path = args.output / f"{name}.log"
             with csv_path.open("wb") as out, log_path.open("wb") as err:
                 run = subprocess.run([args.exe.resolve(), "models/sensevoice-small",
-                                      f"scratch/{sample}/cmvn.f32", args.references / sample, *flags],
+                                      f"scratch/{sample}/cmvn.f32", ref, *flags],
                                      env=env, stdout=out, stderr=err)
             with csv_path.open() as file:
                 records = list(csv.DictReader(file))
