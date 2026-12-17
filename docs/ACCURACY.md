@@ -1,5 +1,7 @@
 # 数值对齐与回归
 
+原生 Rust 与 Vulkan 版本见[2026 年 12 月 18 日验收报告](performance/native/RESULTS.md)。以下保留历史记录。
+
 2026-12-16，Windows x86-64。评估使用 [SenseVoiceSmall 官方样本](https://huggingface.co/FunAudioLLM/SenseVoiceSmall/tree/3847d57b6bdf2dd8875cb1508d2af43d80a16bf7/example)。没有独立人工标注，因此只能报告实现间的一致性，不能推断 CER 或 WER。
 
 当前版本实测见[子组投影、常驻 CTC 与准确性](performance/ROUND3.md)。上一版 WGSL 路径的中韩逐层误差、五语对照与原始数据见[优化报告](performance/OPTIMIZATION.md)。下文保留通用 Burn 路径基线。

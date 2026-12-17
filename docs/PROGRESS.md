@@ -1,5 +1,7 @@
 # 验收记录
 
+原生 Rust 与 Vulkan 版本见[2026 年 12 月 18 日验收报告](performance/native/RESULTS.md)。以下保留历史记录。
+
 2026-12-16，Windows x86-64，Intel Core i9-14900HX，MSYS2 UCRT64 Rust 1.100.0 stable。
 
 ## Intel 子组与常驻推理

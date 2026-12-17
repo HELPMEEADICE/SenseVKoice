@@ -60,6 +60,7 @@ Rust 中用 `let mut stream = recognizer.stream(800)?;` 创建会话，按任意
 
 [Rust 示例](crates/sensevkoice/examples/recognize.rs) 支持模型复用。单声道 f32 和 i16 分别调用 transcribe_pcm 和 transcribe_i16。可选 C 和 Python 用法见 [英文文档](README.md)。
 
+- [原生引擎实测与验收](docs/performance/native/RESULTS.md)
 - [架构与接口](docs/ARCHITECTURE.md)
 - [开发进度及限制](docs/PROGRESS.md)
 - [性能与内存](docs/BENCHMARK.md)
@@ -70,7 +71,7 @@ SenseVKoice 代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限�
 
 ## Intel 混合 INT8
 
-在支持 FP16 和子组的 Intel Vulkan 设备上可显式启用。使用现有权重，加载时在 GPU 上打包，无需另行转换。Rust 配置使用 `.precision(Precision::Fp16).intel_int8(true)`。JSON 的 `precision` 表示基础浮点精度，`int8_projections` 表示实际启用了混合投影。量化可能改变识别结果，默认关闭。
+在支持 FP16、子组操作和有符号整数点积的 Intel Vulkan 1.3 设备上可显式启用。使用现有权重，加载时在 GPU 上打包，无需另行转换。Rust 配置使用 `.precision(Precision::Fp16).intel_int8(true)`。JSON 的 `precision` 表示基础浮点精度，`int8_projections` 表示实际启用了混合投影。量化可能改变识别结果，默认关闭。
 
 ~~~powershell
 target/release/sensevkoice transcribe models/sensevoice-small/zh.wav --backend vulkan --device Intel --precision fp16 --intel-int8 --json
