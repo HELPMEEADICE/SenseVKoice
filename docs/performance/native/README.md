@@ -39,3 +39,17 @@ python tools/bench/native_replay.py target/release/sensevkoice.exe scratch/repla
 [25 GPU measurements](original-gpu.csv) cover 1, 5, 10, 30 and 60 seconds. Each row uses a fresh process, an initial transcribe, five warmups and 30 test calls. Durations, run counts, CLI-reported precision, backend stability and token stability were checked. Timings use nearest-rank percentiles, mean RTF includes preprocessing and decoding, and working-set peaks are sampled in MiB. Original NVIDIA has no exposed INT8 mode. The 60-second fixture goes through the CLI's two default 30-second segments.
 
 The 5- and 60-second results are from the first pass. Some measurements for other durations overlapped other tasks on the same GPU, so the entire 1/10/30-second subset was repeated with exclusive GPU use. [First pass](original-gpu-overlap.csv) and [intermediate repeat](original-gpu-repeat.csv) are kept separately. The host also ran builds or CPU recognition during some GPU tests. Laptop power sharing, driver cache state and background load can affect first-use times and tail latency. Recheck close results in alternating pairs.
+
+## CPU FP32 comparison
+
+Both programs ran the same PCM16 fixtures with 1, 4 and 8 threads. Four is the CLI default. Every process performed one first inference, five warmups and 30 timed calls. All 15 native results matched the original device, precision, collapsed tokens, text, language, emotion and events. No token changes were reported within any run. The tested native CPU executable had SHA-256 `1490c7e9972e79c74adcc8eebcb4abc73dd730c72b125667eb557090e83e565a`. Later GPU-only revisions can change the executable hash.
+
+The original short tests overlapped builds and validation, producing long latency tails. A second original run after the native matrix took significantly less time. This table uses that complete repeat for 1, 5 and 10 seconds and the original run for 30 and 60 seconds. Each entry shows the mean inference time in milliseconds from original to native. The laptop also ran other work during long cases, including a separate stream during the original single-thread CPU test. Treat precise relative changes as machine- and load-dependent.
+
+| Threads | 1 s | 5 s | 10 s | 30 s | 60 s |
+|---|---:|---:|---:|---:|---:|
+| 1 | 279.67 → 115.75 | 587.15 → 386.00 | 1005.39 → 724.83 | 3666.75 → 2530.78 | 7350.29 → 5072.19 |
+| 4 | 113.06 → 37.77 | 414.64 → 106.96 | 578.50 → 209.09 | 1775.33 → 670.76 | 3655.00 → 1373.10 |
+| 8 | 93.64 → 26.23 | 297.25 → 69.46 | 537.74 → 123.11 | 1716.00 → 385.47 | 4108.27 → 804.73 |
+
+Peak native working set stayed between 948.93 and 949.17 MiB. At 60 seconds the original peaked between 1009.53 and 1011.95 MiB. Loading times varied, with some slower native starts. Full metrics including model load, first inference, tail percentiles, end-to-end means, RTF and memory are available for the [original run](original-cpu.csv), [native comparison to first pass](cpu-final.csv), [original repeat](original-cpu-repeat.csv) and [comparison to repeated short tests](cpu-repeat.csv).
