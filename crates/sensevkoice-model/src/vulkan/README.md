@@ -42,7 +42,8 @@ shader tools.
   allocation retires after the upload fence. Each inference uses one compute
   queue submission and one completion fence. The graph uses pipeline barriers
   between dependent dispatches. No cross-queue handoff is involved.
-* Up to four frame lengths share the largest normal recording's allocations.
+* Up to 16 frame lengths share the largest normal recording's allocations.
+  A minimum capacity of 176 frames covers all partials in a 10 s stream.
   Every recording must allocate the same buffers in the same order. Each
   descriptor uses the logical size of its own recording. Changing this order
   requires revisiting `Runtime::alloc` and the cache invalidation tests.

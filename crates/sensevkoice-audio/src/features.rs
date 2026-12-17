@@ -207,7 +207,7 @@ mod tests {
         {
             let mut expected = [0.; BINS];
             f.fbank_block(frame, &mut expected);
-            assert_eq!(actual, expected);
+            assert_eq!(actual, &expected);
         }
     }
     #[test]

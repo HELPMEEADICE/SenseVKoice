@@ -44,6 +44,7 @@ struct Block {
     down: Projection,
 }
 struct Plan {
+    capacity: u32,
     t: u32,
     input: Buf,
     output: Buf,
@@ -260,18 +261,32 @@ impl Encoder {
         rt.begin_slot(profile, slot, resident)?;
         let h = self.ctc.h;
         let row = t as u64 * 512 * 4;
-        let input = rt.alloc(t as u64 * 560 * 4, true)?;
-        let x = rt.alloc(row, false)?;
-        let tp = rt.alloc(row, false)?;
-        let normed = rt.alloc(input.size, false)?;
-        let qkv = rt.alloc(if h { 3 * row / 2 } else { 3 * row }, false)?;
-        let scores = rt.alloc(16 * t as u64 * t as u64, false)?;
-        let att = rt.alloc(row, false)?;
-        let context = rt.alloc(row, false)?;
-        let memory = rt.alloc(row, false)?;
-        let wide = rt.alloc(4 * row, false)?;
+        // Default streaming emits a new partial every 800 ms up to 10 s.
+        // A shared short-utterance arena avoids allocating a full graph on
+        // every partial. Neither dispatch dimensions nor input lengths round up.
+        let capacity = if trace || logits || profile {
+            t
+        } else {
+            t.max(176)
+        };
+        let alloc = |rt: &mut Runtime, unit: u64, host: bool| -> Result<Buf> {
+            let mut b = rt.alloc(capacity as u64 * unit, host)?;
+            b.size = t as u64 * unit;
+            Ok(b)
+        };
+        let input = alloc(rt, 560 * 4, true)?;
+        let x = alloc(rt, 2048, false)?;
+        let tp = alloc(rt, 2048, false)?;
+        let normed = alloc(rt, 560 * 4, false)?;
+        let qkv = alloc(rt, if h { 3072 } else { 6144 }, false)?;
+        let mut scores = alloc(rt, 16 * capacity as u64, false)?;
+        scores.size = 16 * t as u64 * t as u64;
+        let att = alloc(rt, 2048, false)?;
+        let context = alloc(rt, 2048, false)?;
+        let memory = alloc(rt, 2048, false)?;
+        let wide = alloc(rt, 8192, false)?;
         let quant = if self.int8 {
-            Some([rt.alloc(row, false)?, rt.alloc(t as u64 * 4, false)?])
+            Some([alloc(rt, 2048, false)?, alloc(rt, 4, false)?])
         } else {
             None
         };
@@ -329,18 +344,21 @@ impl Encoder {
             let intel_attention = rt.gpu.properties.vendor_id == 0x8086
                 && rt.gpu.subgroup >= 8
                 && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2;
+            let short = warp && h && t <= 128;
             rt.dispatch(
                 "qk",
                 if intel_attention {
                     spv!("intel_qk", h)
+                } else if short {
+                    spv!("nv_short")
                 } else {
                     spv!("qk", h)
                 },
                 [0; 3],
                 params,
                 [
-                    t.div_ceil(16),
-                    t.div_ceil(if intel_attention { 8 } else { 16 }),
+                    t.div_ceil(if short { 8 } else { 16 }),
+                    t.div_ceil(if short || intel_attention { 8 } else { 16 }),
                     4,
                 ],
                 &[qkv, scores],
@@ -366,7 +384,13 @@ impl Encoder {
                 rt.dispatch(
                     "softmax_av",
                     if warp { spv!("warp", h) } else { spv!("av", h) },
-                    [0; 3],
+                    // Preserve every key. Bucket the shared softmax row so short
+                    // utterances can keep more warps resident on the SM.
+                    if warp {
+                        [t.next_power_of_two().max(128), 0, 0]
+                    } else {
+                        [0; 3]
+                    },
                     params,
                     [4, t, 1],
                     &[qkv, scores, att],
@@ -410,19 +434,20 @@ impl Encoder {
             &[tp, self.tp[0], self.tp[1], normed],
         )?;
         capture(rt, "tp_norm".into(), normed, h)?;
-        let y = rt.alloc(t as u64 * 25056 * if h { 2 } else { 4 }, false)?;
+        let y = alloc(rt, 25056 * if h { 2 } else { 4 }, false)?;
         linear.run(rt, "ctc", normed, &self.ctc, y, None)?;
         let output = if logits {
             let host = rt.alloc(y.size, true)?;
             rt.copy(y, host, 0, y.size);
             host
         } else {
-            let ids = rt.alloc(t as u64 * 4, true)?;
+            let ids = alloc(rt, 4, true)?;
             rt.dispatch("argmax", spv!("top", h), [0; 3], params, grid, &[y, ids])?;
             ids
         };
         rt.finish()?;
         Ok(Plan {
+            capacity,
             t,
             input,
             output,
@@ -455,7 +480,7 @@ impl Encoder {
         // A plan owns its command buffer and descriptor sets, but shares all
         // intermediate storage with the largest recording. Execution is fenced
         // and serialized. Diagnostics require extra allocations and run alone.
-        if !cache || rt.profile || plans.first().is_some_and(|p| t > p.t) {
+        if !cache || rt.profile || plans.first().is_some_and(|p| p.t == 0 || t > p.capacity) {
             plans.clear();
         }
         if let Some(slot) = plans.iter().position(|p| p.t == t) {

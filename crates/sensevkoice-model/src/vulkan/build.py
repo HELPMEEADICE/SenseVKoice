@@ -37,3 +37,5 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("intel_av" + suffix, "intel_av", *defs)
     compile_shader("wide" + suffix, "intel", *defs, "WIDE", "ROWS=8")
 
+
+compile_shader("nv_short", "nv_short", "HALF")
