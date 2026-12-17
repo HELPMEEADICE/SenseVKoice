@@ -614,7 +614,7 @@ fn nvidia_attention_matches_generic() -> Result<()> {
     let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
     let dev = &gpu.setup.device;
     let mut pipelines = HashMap::new();
-    for t in [1u32, 17, 87, 128, 129, 257] {
+    for t in [1u32, 2, 3, 4, 5, 6, 7, 8, 17, 87, 128, 129, 257] {
         let data: Vec<u16> = (0..t * 1536)
             .map(|i| half::f16::from_f32(((i * 71 % 251) as f32 - 125.) / 128.).to_bits())
             .collect();

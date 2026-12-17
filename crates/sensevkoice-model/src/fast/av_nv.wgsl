@@ -31,7 +31,7 @@ fn main(@builtin(workgroup_id) g:vec3u,@builtin(subgroup_invocation_id) lane:u32
     let channel=g.x*32u+lane;
     var acc=vec4f(0.);
     // Issue eight independent V loads before consuming the first row.
-    // Keep the dependent FMAs in key order, including the scalar tail.
+    // Keep the dependent FMAs in key order, including the partial tile.
     var i=0u;
     for(;i+8u<=t;i+=8u){
         let p=i*384u+256u+channel;
@@ -52,8 +52,15 @@ fn main(@builtin(workgroup_id) g:vec3u,@builtin(subgroup_invocation_id) lane:u32
         acc=fma(vec4f(v6),vec4f(weights[i+6u]),acc);
         acc=fma(vec4f(v7),vec4f(weights[i+7u]),acc);
     }
-    for(;i<t;i++){
-        acc=fma(vec4f(qkv[i*384u+256u+channel]),vec4f(weights[i]),acc);
-    }
+    // At 87 frames the last seven loads previously ran in a serial loop.
+    // Each guard is uniform across the warp. Never read a padded V or weight.
+    let tail=i*384u+256u+channel;
+    if(i+0u<t){acc=fma(vec4f(qkv[tail+0u]),vec4f(weights[i+0u]),acc);}
+    if(i+1u<t){acc=fma(vec4f(qkv[tail+384u]),vec4f(weights[i+1u]),acc);}
+    if(i+2u<t){acc=fma(vec4f(qkv[tail+768u]),vec4f(weights[i+2u]),acc);}
+    if(i+3u<t){acc=fma(vec4f(qkv[tail+1152u]),vec4f(weights[i+3u]),acc);}
+    if(i+4u<t){acc=fma(vec4f(qkv[tail+1536u]),vec4f(weights[i+4u]),acc);}
+    if(i+5u<t){acc=fma(vec4f(qkv[tail+1920u]),vec4f(weights[i+5u]),acc);}
+    if(i+6u<t){acc=fma(vec4f(qkv[tail+2304u]),vec4f(weights[i+6u]),acc);}
     y[g.y*128u+channel]=V(acc);
 }
