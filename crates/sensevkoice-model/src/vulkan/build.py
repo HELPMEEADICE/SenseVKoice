@@ -9,7 +9,7 @@ Path("spv").mkdir(exist_ok=True)
 
 def compile_shader(name, source, *defines):
     path = f"spv/{name}.spv"
-    target = "vulkan1.3" if "DOT" in defines else ("vulkan1.2" if "HALF" in defines else "vulkan1.1")
+    target = "vulkan1.3" if "DOT" in defines else ("vulkan1.2" if "HALF" in defines or source.startswith("intel") else "vulkan1.1")
     run(["glslangValidator", "--target-env", target, "-o", path,
          *(f"-D{x}" for x in defines), f"{source}.comp"], check=True)
     run(["spirv-opt", "-O", "--strip-debug", path, "-o", path], check=True)
@@ -26,3 +26,8 @@ compile_shader("intel", "intel", "HALF", "ROWS=8")
 compile_shader("quant", "quant", "HALF")
 for rows in (4, 8):
     compile_shader(f"dot{rows}", "intel", "HALF", "DOT", f"ROWS={rows}")
+
+compile_shader("softmax", "softmax")
+for suffix, defs in [("32", []), ("16", ["HALF"])]:
+    compile_shader("intel_av" + suffix, "intel_av", *defs)
+    compile_shader("wide" + suffix, "intel", *defs, "WIDE", "ROWS=8")

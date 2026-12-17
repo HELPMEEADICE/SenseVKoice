@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+RW(0,float,s);
+layout(local_size_x=8) in;
+void main(){
+    uint base=g.x*t;
+    float peak=-3.402823e38;
+    for(uint i=lane;i<t;i+=8) peak=max(peak,s[base+i]);
+    peak=subgroupMax(peak);
+    float sum=0;
+    for(uint i=lane;i<t;i+=8){
+        float v=exp(s[base+i]-peak);
+        sum+=v;
+        s[base+i]=v;
+    }
+    float den=subgroupAdd(sum);
+    for(uint i=lane;i<t;i+=8) s[base+i]/=den;
+}

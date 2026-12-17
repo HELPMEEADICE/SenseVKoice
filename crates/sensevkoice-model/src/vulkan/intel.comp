@@ -14,7 +14,11 @@ RO(0,uint,a); RO(1,uvec4,b); RO(4,float,rows); RO(5,vec4,cols);
 #define A ivec4
 #else
 RO(0,V,a); RO(1,V,b);
+#ifdef WIDE
+#define A vec4
+#else
 #define A V
+#endif
 #endif
 RO(2,V,bias); RW(3,V,y);
 layout(local_size_x=16) in;
@@ -34,9 +38,18 @@ void main(){
                 acc[j]+=ivec4(sdot(x,w.x,0),sdot(x,w.y,0),sdot(x,w.z,0),sdot(x,w.w,0));
             }
 #else
-            uvec2 z=floatBitsToUint(vec2(0));
+#ifdef WIDE
+            vec4 z=vec4(a[pos+h+u]);
+            unroll_for(int j=0;j<ROWS;j++){
+                vec4 x=subgroupBroadcast(z,j);
+                unroll_for(uint p=0;p<4;p++){
+                    vec4 w=vec4(b[(4*(h+u)+p)*N+col]);
+                    acc[j]=fma(vec4(x[p]),w,acc[j]);
+                }
+            }
+#else
             V src=a[pos+h+u];
-            z=uvec2(packHalf2x16(vec2(src.xy)),packHalf2x16(vec2(src.zw)));
+            uvec2 z=uvec2(packHalf2x16(vec2(src.xy)),packHalf2x16(vec2(src.zw)));
             unroll_for(int j=0;j<ROWS;j++){
                 uvec2 v=subgroupBroadcast(z,j);
                 V x=V(unpackHalf2x16(v.x),unpackHalf2x16(v.y));
@@ -46,6 +59,7 @@ void main(){
                     else acc[j]=fma(V(x[p]),w,acc[j]);
                 }
             }
+#endif
 #endif
         }
     }

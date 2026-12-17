@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+RO(0,V,qkv); RO(1,float,s); RW(2,V,y);
+layout(local_size_x=16) in;
+void main(){
+    uint row=id.y*8;
+    uint base=(id.x/32*t+min(row+gl_SubgroupInvocationID%8,t-1))*t;
+    vec4 acc[8];
+    unroll_for(int j=0;j<8;j++) acc[j]=vec4(0);
+    for(uint i=0;i<t;i++){
+        vec4 v=vec4(qkv[i*384+256+id.x]);
+        float p=s[base+i];
+        unroll_for(int j=0;j<8;j++) acc[j]=fma(v,vec4(subgroupBroadcast(p,j)),acc[j]);
+    }
+    unroll_for(int j=0;j<8;j++) if(row+j<t) y[(row+j)*128+id.x]=V(acc[j]);
+}
