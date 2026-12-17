@@ -43,10 +43,29 @@ pub struct Gpu {
     pub properties: vk::PhysicalDeviceProperties,
     pub timestamp_bits: u32,
     pub subgroup: u32,
+    min_subgroup_size: u32,
     pub dot: bool,
     pub name: String,
     pub precision: Precision,
     _instance: Instance,
+}
+impl Gpu {
+    /// Intel projection modules target Vulkan 1.2 / SPIR-V 1.5. The
+    /// instance may negotiate a lower version than the hardware advertises.
+    pub fn supports_intel_subgroups(&self) -> bool {
+        self.properties.vendor_id == 0x8086
+            && self._instance.version.min(self.properties.api_version) >= vk::API_VERSION_1_2
+            && self.subgroup >= 8
+    }
+
+    /// SPIR-V 1.6 dot kernels may use a smaller subgroup than the default.
+    /// Every broadcast index 0..7 must name an active invocation.
+    pub fn supports_intel_int8(&self) -> bool {
+        self.supports_intel_subgroups()
+            && self.precision == Precision::Fp16
+            && self.dot
+            && self.min_subgroup_size >= 8
+    }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
@@ -63,6 +82,7 @@ struct Entry {
     family: u32,
     bits: u32,
     subgroup: u32,
+    min_subgroup_size: u32,
     dot: bool,
     properties: vk::PhysicalDeviceProperties,
 }
@@ -120,6 +140,7 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
                 .iter()
                 .any(|e| e.extension_name_as_c_str().ok() == Some(ash::ext::pci_bus_info::NAME));
             let mut groups = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
             let mut props = vk::PhysicalDeviceProperties2::default()
                 .push_next(&mut groups)
@@ -129,6 +150,9 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
             }
             if v >= vk::API_VERSION_1_2 {
                 props = props.push_next(&mut driver)
+            }
+            if v >= vk::API_VERSION_1_3 {
+                props = props.push_next(&mut control);
             }
             i.get_physical_device_properties2(id, &mut props);
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
@@ -190,6 +214,7 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
                 family: family as u32,
                 bits: q.timestamp_valid_bits,
                 subgroup,
+                min_subgroup_size: control.min_subgroup_size,
                 dot: f13.shader_integer_dot_product != 0,
                 properties: p,
             });
@@ -272,6 +297,7 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
             submit_lock: Mutex::new(()),
             properties: e.properties,
             subgroup: e.subgroup,
+            min_subgroup_size: e.min_subgroup_size,
             dot: e.dot,
             timestamp_bits: e.bits,
             name: e.adapter.name.clone(),
