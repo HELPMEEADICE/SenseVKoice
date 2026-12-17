@@ -611,10 +611,9 @@ impl Linear {
         let t = self.t;
         let narrow_sg = self.subgroup && p.h && p.n.is_multiple_of(64);
         let sg = rt.gpu.supports_intel_subgroups();
-        let fused = narrow_sg && rt.gpu.subgroup_f16 && p.scale.is_none();
         let mode = if p.n == 2048 {
             1
-        } else if residual.is_some() && (!sg || fused) {
+        } else if residual.is_some() && !sg {
             2
         } else {
             0
@@ -660,7 +659,7 @@ impl Linear {
                 spec,
                 params,
                 [groups, t.div_ceil(8), 1],
-                &[x, p.w, p.b, y, residual.unwrap_or(x)],
+                &[x, p.w, p.b, y],
             )?;
         } else {
             let narrow = rt.gpu.nvidia_tiles()
@@ -680,9 +679,10 @@ impl Linear {
                 &[x, p.w, p.b, y, residual.unwrap_or(x)],
             )?;
         }
+        // Keep the half projection store before adding the FP32 residual.
+        // A register-only cast can change rounding on Intel drivers.
         if let Some(dst) = residual
             && sg
-            && !fused
         {
             rt.dispatch(
                 "residual",

@@ -16,9 +16,6 @@ int sdot(uint a,uint b,spirv_literal int fmt);
 RO(0,uint,a); RO(1,uvec4,b); RO(4,float,rows); RO(5,vec4,cols);
 #define A ivec4
 #else
-#ifdef DIRECT
-RW(4,vec4,residual);
-#endif
 #ifdef PAIRED
 RO(0,uvec4,a);
 #else
@@ -103,12 +100,6 @@ void main(){
 #else
         vec4 v=vec4(acc[j])+vec4(other[j])+vec4(bias[col]);
 #endif
-        uint idx=(base+j)*N+col;
-#ifdef DIRECT
-        // Preserve the half rounding of the unfused down projection.
-        if(mode==2) residual[idx]+=vec4(V(v));
-        else
-#endif
-        y[idx]=V(mode==1?max(v,vec4(0)):v);
+        y[(base+j)*N+col]=V(mode==1?max(v,vec4(0)):v);
     }
 }
