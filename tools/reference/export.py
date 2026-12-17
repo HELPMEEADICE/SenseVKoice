@@ -41,6 +41,7 @@ def export(args):
         att.forward_attention = capture(att.forward_attention, f"attention{i}")
         layer.register_forward_hook(lambda m, a, y, i=i: out.update({f"layer{i}": y[0]}))
     h, _ = enc(x, torch.tensor([x.size(1)]))
+    out["tp_norm"] = h
     out["logits"] = F.linear(h, state["ctc.ctc_lo.weight"], state["ctc.ctc_lo.bias"])
     args.output.mkdir(parents=True, exist_ok=True)
     for key, t in out.items():
