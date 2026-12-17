@@ -89,7 +89,6 @@ struct Workspace {
     qkv: Vec<f32>,
     context: Vec<f32>,
     intermediate: Vec<f32>,
-    packed: Vec<f32>,
 }
 pub(super) struct Encoder {
     blocks: Vec<Block>,
@@ -160,11 +159,12 @@ impl Encoder {
             qkv,
             context,
             intermediate,
-            packed,
         } = guard.as_deref_mut().unwrap_or(&mut temporary);
         state.resize(n, 0.);
         norm.resize(input.len(), 0.);
-        qkv.resize(t * 1536, 0.);
+        // QKV and both attention projections finish before FFN. Alternate
+        // these buffers between packed output and row-major activations.
+        qkv.resize(t * 2048, 0.);
         context.resize(n, 0.);
         intermediate.resize((t * 2048).max(512 * (t * 2 + t.next_multiple_of(16))), 0.);
         for (i, b) in self.blocks.iter().enumerate() {
@@ -174,10 +174,11 @@ impl Encoder {
             }
             let x = if i == 0 { input } else { state.as_slice() };
             b.norm1.apply(x, &mut norm[..x.len()]);
-            b.qkv.apply(&norm[..x.len()], qkv, packed);
-            gemm::attention(qkv, &mut norm[..n], intermediate);
-            b.out.apply(&norm[..n], context, packed);
-            fsmn(qkv, &b.memory, &mut norm[..n]);
+            let fused = &mut qkv[..t * 1536];
+            b.qkv.apply(&norm[..x.len()], fused, intermediate);
+            gemm::attention(fused, &mut norm[..n], intermediate);
+            b.out.apply(&norm[..n], context, intermediate);
+            fsmn(fused, &b.memory, &mut norm[..n]);
             if let Some(f) = trace.as_mut() {
                 f(&format!("attention{i}"), context)?;
                 f(&format!("fsmn{i}"), &norm[..n])?;
@@ -188,8 +189,8 @@ impl Encoder {
             }
             b.norm2.apply(state, &mut norm[..n]);
             let intermediate = &mut intermediate[..t * 2048];
-            b.up.apply_with::<true>(&norm[..n], intermediate, packed);
-            b.down.apply(intermediate, context, packed);
+            b.up.apply_with::<true>(&norm[..n], intermediate, qkv);
+            b.down.apply(intermediate, context, qkv);
             for j in 0..n {
                 state[j] += context[j];
             }
@@ -205,14 +206,14 @@ impl Encoder {
         if logits || trace.is_some() {
             let mut data = vec![0.; t * 25055];
 
-            self.ctc.apply(h, &mut data, packed);
+            self.ctc.apply(h, &mut data, qkv);
             ensure!(data.iter().all(|v| v.is_finite()), "nonfinite logits");
             if let Some(f) = trace {
                 f("logits", &data)?;
             }
             Ok(Output::Logits(data))
         } else {
-            Ok(Output::Ids(self.ctc.ids(h, packed)?))
+            Ok(Output::Ids(self.ctc.ids(h, qkv)?))
         }
     }
 }
