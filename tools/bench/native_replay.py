@@ -32,7 +32,10 @@ def run(exe, options, cmd, pcm):
             raise ValueError("No final events")
         return {"events": events, "wall_ms": wall_ms}
     result = json.loads(data)
-    if result.get("fallback_reason") or not result["text"]:
+    backend = options[options.index("--backend") + 1]
+    precision = "fp16" if "fp16" in options else "fp32"
+    if (result.get("fallback_reason") or not result["text"] or result["backend"] != backend
+            or result["precision"] != precision or result["int8_projections"] != ("--intel-int8" in options)):
         raise ValueError(result)
     return result
 
@@ -45,6 +48,11 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=dict(cases()))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
+    archived = {}
+    if args.reference and args.reference.is_file():
+        for line in args.reference.read_text(encoding="utf-8").splitlines():
+            item = json.loads(line)
+            archived[item["case"], item["sample"]] = item
     failed = []
     for key, options in cases():
         if args.cases and key not in args.cases:
@@ -56,9 +64,10 @@ def main():
                 result = run(args.exe.resolve(), options, cmd, pcm)
                 save(path, result)
                 if args.reference:
-                    original = json.loads((args.reference / path.name).read_bytes())
+                    original = (archived[key, name] if archived else
+                                json.loads((args.reference / path.name).read_bytes()))
                     fields = ("events",) if pcm else (
-                        "tokens", "text", "language", "emotion", "events", "precision", "backend")
+                        "tokens", "text", "language", "emotion", "events")
                     for field in fields:
                         if result[field] != original[field]:
                             failed.append(f"{path.name} {field}")

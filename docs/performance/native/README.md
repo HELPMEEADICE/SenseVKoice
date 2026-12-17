@@ -27,3 +27,9 @@ Commit 84fbec5e5d766984e24e5774cf8921863643dcad was built on Windows x86_64 with
 | Intel INT8 | 98/98 | 80/81 | 0.9922507603 | 0.9983000187 |
 
 [Original tokens, text, tags and stream events](original-recognition.jsonl) cover five clips in both auto and forced-language modes, a separate Chinese ITN-off request, and stdin streaming. All six configurations completed 12 requests each. The original Intel mixed INT8 mode differs from CPU on both Japanese and Cantonese in both language modes. Compare each candidate with its own original mode. These measurements test implementations for agreement and cannot establish corpus accuracy.
+
+Use this command to replay the six archived modes without building the original CLI. It checks the requested mode, including mixed INT8, before comparing the recognition fields.
+
+```powershell
+python tools/bench/native_replay.py target/release/sensevkoice.exe scratch/replay-current --reference docs/performance/native/original-recognition.jsonl --cases cpu-4 NVIDIA-fp16 NVIDIA-fp32 Intel-fp16 Intel-int8 Intel-fp32
+```
