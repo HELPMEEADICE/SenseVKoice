@@ -40,7 +40,8 @@ with args.output.open('x',encoding='utf-8') as stream:
             print(json.dumps(dict(pair=pair,build=label,result=data),ensure_ascii=False),
                   file=stream,flush=True)
             if args.verify:
-                if data['different_token_runs'] or first.get('fallback_reason'):
+                if (data['different_token_runs'] or data.get('different_warmup_token_runs', 0)
+                        or first.get('fallback_reason')):
                     raise RuntimeError(f'pair {pair} {label}: unstable tokens or fallback')
                 if reference is None:
                     reference = first

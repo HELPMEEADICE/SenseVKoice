@@ -38,6 +38,11 @@ class SustainedTests(unittest.TestCase):
             extra.write_text(json.dumps(run), encoding='utf-8')
             self.assertTrue(check(path, 2, 40, extra))
             self.assertFalse(check(path, 2, 40, extra, 20))
+            run['different_warmup_token_runs'] = 1
+            extra.write_text(json.dumps(run), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'unstable tokens'):
+                check(path, 2, 40, extra)
+            run['different_warmup_token_runs'] = 0
             first['tokens'] = [2]
             extra.write_text(json.dumps(run), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'tokens'):

@@ -52,6 +52,7 @@ def check(path, pairs, iterations, sustained=None, window=None):
                 or first['audio_duration_ms'] != 5000 or first['backend'] != 'vulkan'
                 or 'NVIDIA' not in first['device'] or first['precision'] != 'fp16'
                 or first['fallback_reason'] or run['different_token_runs']
+                or run.get('different_warmup_token_runs', 0)
                 or not first['tokens'] or not first['text'] or not run.get('samples_ms')):
             raise ValueError(f'{name}: invalid configuration, fallback or unstable tokens')
         fields = ('device', 'tokens', 'text', 'language', 'emotion', 'events')

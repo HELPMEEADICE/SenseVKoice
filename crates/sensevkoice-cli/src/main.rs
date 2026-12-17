@@ -127,9 +127,16 @@ fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> R
     let load = start.elapsed().as_secs_f64() * 1e3;
     let run = || r.transcribe_file(input);
     let first = run()?;
+    let warmup_start = Instant::now();
+    let mut warmup_changed = 0usize;
     for _ in 0..warmup {
-        run()?;
+        let x = run()?;
+        ensure!(x.backend == first.backend, "backend changed during warmup");
+        if x.tokens != first.tokens {
+            warmup_changed += 1;
+        }
     }
+    let warmup_ms = warmup_start.elapsed().as_secs_f64() * 1e3;
     let mut totals = Vec::with_capacity(n);
     let mut inference = Vec::with_capacity(n);
     let mut preprocessing = Vec::with_capacity(n);
@@ -156,6 +163,8 @@ fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> R
         "threads": threads,
         "requested_precision": requested,
         "warmup": warmup,
+        "warmup_ms": warmup_ms,
+        "different_warmup_token_runs": warmup_changed,
         "iterations": n,
         "first": first,
         "inference": stats(&inference),
