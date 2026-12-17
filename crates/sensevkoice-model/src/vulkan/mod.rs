@@ -225,6 +225,13 @@ impl Encoder {
             int8,
         })
     }
+    pub(super) fn reserved(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rt
+            .reserved()
+    }
     pub(super) fn bytes(&self) -> u64 {
         self.state
             .lock()
@@ -400,7 +407,7 @@ impl Encoder {
     pub(super) fn run(
         &self,
         input: &[f32],
-        mut trace: Option<&mut Trace<'_>>,
+        trace: Option<&mut Trace<'_>>,
         logits: bool,
     ) -> Result<Output> {
         let t = input.len() / 560;
@@ -453,18 +460,27 @@ impl Encoder {
         let p = &plans[*active];
         rt.write(p.input, 0, bytemuck::cast_slice(input))?;
         rt.submit()?;
-        if let Some(f) = trace.as_mut() {
-            for (name, b, h) in &p.captures {
-                f(name, &read_float(rt, *b, *h)?)?;
-            }
-        }
         if logits {
-            let data = read_float(rt, p.output, self.ctc.h)?;
-            let result: Vec<_> = data
-                .chunks_exact(VOCAB + 1)
-                .flat_map(|r| r[..VOCAB].iter().copied())
-                .collect();
+            // Copy diagnostic captures before invoking user code. A callback may
+            // re-enter the model, replace the recording, or return an error.
+            let mut captures = Vec::with_capacity(p.captures.len());
+            for (name, b, h) in &p.captures {
+                captures.push((name.clone(), read_float(rt, *b, *h)?));
+            }
+            let mut result = read_float(rt, p.output, self.ctc.h)?;
+            plans.clear();
+            rt.truncate(*resident);
+            drop(state);
+            // Remove the single padded vocabulary lane in place.
+            for i in 1..t as usize {
+                let offset = i * (VOCAB + 1);
+                result.copy_within(offset..offset + VOCAB, i * VOCAB);
+            }
+            result.truncate(t as usize * VOCAB);
             if let Some(f) = trace {
+                for (name, row) in captures {
+                    f(&name, &row)?;
+                }
                 f("logits", &result)?;
             }
             Ok(Output::Logits(result))

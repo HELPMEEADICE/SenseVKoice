@@ -114,6 +114,15 @@ impl Encoder {
             work: Mutex::default(),
         })
     }
+    pub(super) fn scratch_bytes(&self) -> (u64, u64) {
+        let Ok(w) = self.work.try_lock() else {
+            return (0, 0);
+        };
+        let buffers = [&w.state, &w.norm, &w.qkv, &w.context, &w.intermediate];
+        let used = buffers.iter().map(|v| v.len() as u64 * 4).sum();
+        let reserved = buffers.iter().map(|v| v.capacity() as u64 * 4).sum();
+        (used, reserved)
+    }
     pub(super) fn bytes(&self) -> u64 {
         let norm = |n: &Norm| (n.scale.len() + n.bias.len()) * 4;
         let blocks = self

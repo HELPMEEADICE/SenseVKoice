@@ -173,12 +173,12 @@ impl Recognizer {
             .lock()
             .map_err(|_| anyhow::anyhow!("session unavailable"))?;
         // Keep the historical JSON field for existing benchmark readers.
-        let bytes = session.model.encoder_bytes();
+        let (bytes, reserved) = session.model.buffer_bytes();
         Ok(Some(MemoryPool {
             wgsl_bytes: if session.model.resident() { bytes } else { 0 },
             bytes_in_use: bytes,
-            bytes_reserved: bytes,
-            bytes_padding: 0,
+            bytes_reserved: reserved,
+            bytes_padding: reserved.saturating_sub(bytes),
         }))
     }
     pub fn new(config: RecognizerConfig) -> Result<Self> {
