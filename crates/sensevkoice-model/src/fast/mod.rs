@@ -1,5 +1,5 @@
 //! Fused SANM execution on Burn's own Vulkan device and queue.
-//! A resident head consumes the final hidden state in the same submission.
+//! A resident head consumes the final hidden state in the last submission.
 //! Diagnostic capture and full logits use an independent readback path.
 use super::{Matrix, Reader, Trace};
 use anyhow::{Context, Result, ensure};
@@ -402,7 +402,24 @@ impl Encoder {
     /// Keep the plan locked through final readback to protect its scratch buffers.
     pub(super) fn predict(&self, input: &[f32], head: &ctc::Projection) -> Result<Vec<usize>> {
         self.with_plan(input, false, |plan, mut cmd| {
-            encode(&mut cmd, &plan.ops);
+            // On short NVIDIA FP16 inputs, overlap GPU work with encoding
+            // subsequent dispatches. Queue order protects scratch reuse, and
+            // the plan stays locked until the single CTC readback completes.
+            let mut remaining = plan.ops.as_slice();
+            if plan.fused_av && plan.frames <= 128 {
+                const BATCH: usize = 32;
+                while remaining.len() > BATCH {
+                    let (batch, rest) = remaining.split_at(BATCH);
+                    encode(&mut cmd, batch);
+                    self.setup.queue.submit([cmd.finish()]);
+                    cmd = self
+                        .setup
+                        .device
+                        .create_command_encoder(&Default::default());
+                    remaining = rest;
+                }
+            }
+            encode(&mut cmd, remaining);
             head.predict(&plan.output, plan.frames, cmd)
         })
     }
