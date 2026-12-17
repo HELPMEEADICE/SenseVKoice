@@ -225,9 +225,12 @@ fn encode_positions(x: &mut [f32]) {
         [const { std::sync::OnceLock::new() }; 256];
     fn position(t: usize) -> [f32; INPUT] {
         let mut pos = [0.; INPUT];
-        let step = -(10000f32.ln() / 279.);
-        for i in 0..280 {
-            let angle = (t + 1) as f32 * (i as f32 * step).exp();
+        static FREQUENCIES: std::sync::LazyLock<[f32; 280]> = std::sync::LazyLock::new(|| {
+            let step = -(10000f32.ln() / 279.);
+            std::array::from_fn(|i| (i as f32 * step).exp())
+        });
+        for (i, &frequency) in FREQUENCIES.iter().enumerate() {
+            let angle = (t + 1) as f32 * frequency;
             (pos[i], pos[i + 280]) = angle.sin_cos();
         }
         pos
@@ -377,10 +380,9 @@ impl Model {
             features.frames > 0 && features.frames.checked_mul(INPUT) == Some(features.data.len()),
             "expected nonempty [T,560] input"
         );
-        ensure!(
-            features.data.iter().all(|v| v.is_finite()),
-            "nonfinite input"
-        );
+        // A non-short-circuit reduction lets LLVM vectorize the common valid case.
+        let finite = features.data.iter().fold(true, |ok, v| ok & v.is_finite());
+        ensure!(finite, "nonfinite input");
         let t = features.frames + 4;
         let mut input = Vec::with_capacity(t * INPUT);
         for id in condition(language, itn) {
@@ -578,6 +580,21 @@ mod tests {
         assert_eq!(x[0], 1f32.sin());
         assert_eq!(x[840], 2f32.cos());
         assert!((x[279] - 1e-4).abs() < 1e-9);
+    }
+    #[test]
+    fn positions_across_cache_boundary() {
+        let mut x = vec![0.; 257 * INPUT];
+        encode_positions(&mut x);
+        let step = -(10000f32.ln() / 279.);
+        for t in [255, 256] {
+            let row = &x[t * INPUT..];
+            for i in 0..280 {
+                let angle = (t + 1) as f32 * (i as f32 * step).exp();
+                let (sin, cos) = angle.sin_cos();
+                assert!((row[i] - sin).abs() < 1e-6);
+                assert!((row[i + 280] - cos).abs() < 1e-6);
+            }
+        }
     }
     #[test]
     fn missing_checkpoint() {

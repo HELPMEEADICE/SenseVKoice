@@ -8,14 +8,17 @@ pub fn grid(m: usize, n: usize) -> (u32, u32, u32) {
 /// drift before ReLU. Bias and the final merge are always evaluated in FP32.
 pub fn shader(k: usize, n: usize, relu: bool) -> String {
     debug_assert!(k.is_multiple_of(16) && n.is_multiple_of(64));
+    // K and offset count pairs of vec4h. h counts individual vectors to keep
+    // weight indexing and both accumulation orders unchanged.
     let sums = if relu { 2 } else { 1 };
     let mut s = format!(
         r#"
 enable f16;
 alias V = vec4h;
+struct Pair {{ first: V, second: V }}
 const K = {}u;
 const N = {}u;
-@group(0) @binding(0) var<storage,read> a:array<V>;
+@group(0) @binding(0) var<storage,read> a:array<Pair>;
 @group(0) @binding(1) var<storage,read> b:array<V>;
 @group(0) @binding(2) var<storage,read> bias:array<V>;
 @group(0) @binding(3) var<storage,read_write> c:array<V>;
@@ -26,7 +29,7 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(subgroup_invocation_id)
     let m=arrayLength(&a)/K;
     let offset=min(i+sg%8u,m-1u)*K;
 "#,
-        k / 4,
+        k / 8,
         n / 4
     );
     for r in 0..8 {
@@ -34,9 +37,14 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(subgroup_invocation_id)
             s += &format!("    var acc{grp}_{r}=V(0.0h);\n");
         }
     }
-    s += "    for(var h=0u;h<K;h+=4u){\n";
+    s += "    for(var h=0u;h<2u*K;h+=4u){\n";
     for u in 0..4 {
-        s += &format!("        {{\n        let value=a[offset+h+{u}u];\n");
+        let pair = u / 2;
+        if u % 2 == 0 {
+            s += &format!("        let packed{pair}=a[offset+h/2u+{pair}u];\n");
+        }
+        let field = if u % 2 == 0 { "first" } else { "second" };
+        s += &format!("        {{\n        let value=packed{pair}.{field};\n");
         for r in 0..8 {
             s += &format!("        let a{r}=subgroupBroadcast(value,{r}u);\n");
         }
@@ -71,6 +79,28 @@ fn main(@builtin(global_invocation_id) id:vec3u,@builtin(subgroup_invocation_id)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_input_strides() {
+        for k in [560, 512, 2048] {
+            let source = shader(k, 512, false);
+            assert!(source.contains(&format!("const K = {}u;", k / 8)));
+            assert_eq!(source.matches("=a[offset+").count(), 2);
+            let fields: Vec<_> = source
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("let value="))
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    "packed0.first;",
+                    "packed0.second;",
+                    "packed1.first;",
+                    "packed1.second;"
+                ]
+            );
+        }
+    }
+
     #[test]
     fn subgroup_tiles_and_accumulation() {
         assert_eq!(grid(87, 2048), (32, 11, 1));

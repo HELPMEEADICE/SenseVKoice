@@ -519,7 +519,9 @@ impl Builder<'_> {
         warp32: bool,
     ) -> Result<()> {
         self.kernel(
-            if warp32 {
+            if self.subgroup && pair[0].size() == 512 * 4 {
+                include_str!("norm_sg.wgsl")
+            } else if warp32 {
                 include_str!("norm_nv.wgsl")
             } else {
                 include_str!("norm.wgsl")
