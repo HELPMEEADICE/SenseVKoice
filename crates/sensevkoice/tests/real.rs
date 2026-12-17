@@ -42,7 +42,7 @@ fn vulkan_plan_reuse() -> anyhow::Result<()> {
         )?;
         let first = r.transcribe_file(dir.join("zh.wav"))?;
         assert_eq!(first.backend, "vulkan");
-        assert_eq!(first.encoder, "wgsl");
+        assert_eq!(first.encoder, "spirv");
         if matches!(adapter.vendor_id, 0x8086 | 0x10de) {
             assert!(first.resident);
         }

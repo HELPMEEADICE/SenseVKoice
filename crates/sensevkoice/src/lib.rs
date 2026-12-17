@@ -110,7 +110,6 @@ pub struct Transcript {
 
 struct Session {
     model: Model,
-    device: burn::tensor::Device,
     backend: &'static str,
     name: String,
     precision: Precision,
@@ -119,7 +118,7 @@ struct Session {
 fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
         anyhow::anyhow!(
-            "Burn execution failed: {}",
+            "Native inference failed: {}",
             p.downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| p.downcast_ref::<&str>().copied())
@@ -129,41 +128,22 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 impl Session {
     fn cpu(dir: &Path, reason: Option<String>) -> Result<Self> {
-        let model = guarded(|| {
-            Model::load(
-                dir,
-                &burn::tensor::Device::new(burn_flex::FlexDevice),
-                Precision::Fp32,
-            )
-        })?;
+        let model = guarded(|| Model::load_cpu(dir))?;
         Ok(Self {
             model,
-            device: burn::tensor::Device::new(burn_flex::FlexDevice),
             backend: "cpu",
-            name: "Burn Flex".into(),
+            name: "Native CPU".into(),
             precision: Precision::Fp32,
             reason,
         })
     }
     fn gpu(c: &RecognizerConfig) -> Result<Self> {
         let gpu = sensevkoice_backend::open(&c.device, c.precision)?;
-        let model = if c.intel_int8 {
-            ensure!(
-                gpu.precision == Precision::Fp16 && std::env::var_os("SVK_BURN_ONLY").is_none(),
-                "Intel INT8 requires native FP16 kernels"
-            );
-            Model::load_intel_int8(&c.model_dir, &gpu.device, &gpu.setup)?
-        } else if std::env::var_os("SVK_BURN_ONLY").is_some() {
-            Model::load(&c.model_dir, &gpu.device, gpu.precision)?
-        } else {
-            Model::load_wgpu(&c.model_dir, &gpu.device, gpu.precision, &gpu.setup)?
-        };
-        gpu.device.sync().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let model = Model::load_vulkan(&c.model_dir, gpu.clone(), c.intel_int8)?;
         Ok(Self {
             model,
-            device: gpu.device,
             backend: "vulkan",
-            name: gpu.name,
+            name: gpu.name.clone(),
             precision: gpu.precision,
             reason: None,
         })
@@ -192,11 +172,13 @@ impl Recognizer {
             .session
             .lock()
             .map_err(|_| anyhow::anyhow!("session unavailable"))?;
-        Ok(session.device.memory_pool_usage().map(|p| MemoryPool {
-            wgsl_bytes: session.model.encoder_bytes(),
-            bytes_in_use: p.bytes_in_use,
-            bytes_reserved: p.bytes_reserved,
-            bytes_padding: p.bytes_padding,
+        // Keep the historical JSON field for existing benchmark readers.
+        let bytes = session.model.encoder_bytes();
+        Ok(Some(MemoryPool {
+            wgsl_bytes: if session.model.resident() { bytes } else { 0 },
+            bytes_in_use: bytes,
+            bytes_reserved: bytes,
+            bytes_padding: 0,
         }))
     }
     pub fn new(config: RecognizerConfig) -> Result<Self> {
@@ -308,10 +290,10 @@ impl Recognizer {
             resident: session.model.resident(),
             subgroup_fp16: session.model.subgroup_fp16(),
             int8_projections: session.model.int8_projections(),
-            encoder: if session.model.encoder_bytes() > 0 {
-                "wgsl"
+            encoder: if session.model.resident() {
+                "spirv"
             } else {
-                "burn"
+                "native"
             },
             backend: session.backend,
             device: session.name.clone(),

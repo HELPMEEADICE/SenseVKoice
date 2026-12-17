@@ -5,7 +5,7 @@ import sys
 
 root = Path(sys.argv[1] if len(sys.argv)>1 else 'scratch/results')
 
-print('| Backend | s | Load | First | Mean | P50 | P95 | P99 | Mean total | RTF | × | Peak RSS | Burn pool | WGSL |')
+print('| Backend | s | Load | First | Mean | P50 | P95 | P99 | Mean total | RTF | × | Peak RSS | Reserved | GPU encoder |')
 print('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
 def values(path):
     data=json.loads(path.read_bytes())
@@ -15,7 +15,7 @@ def values(path):
     if 'engine' in data:
         label='Sherpa INT8 '+str(data['threads'])+'T'
     elif first['backend']=='cpu':
-        label='Flex FP32 '+str(data['threads'])+'T'
+        label='CPU FP32 '+str(data['threads'])+'T'
     else:
         label=first['device'].split('(')[0].split()[0]+' '+first['precision'].upper() + (' + INT8' if first.get('int8_projections') else '')
     return [label, int(first['audio_duration_ms']/1000),data['model_load_ms'],first['inference_ms'],

@@ -249,8 +249,8 @@ fn main() -> Result<()> {
                 "version": env!("CARGO_PKG_VERSION"),
                 "model_dir": dir,
                 "weights_bytes": dir.join("model.safetensors").metadata().ok().map(|m|m.len()),
-                "cpu": "Burn Flex",
-                "gpu": "Burn WGPU Vulkan"
+                "cpu": "Native CPU",
+                "gpu": "Vulkan Compute"
             })
         }
         Command::Transcribe { input, options } => {

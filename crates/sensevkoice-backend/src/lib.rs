@@ -146,7 +146,9 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
                 .supported_stages
                 .contains(vk::ShaderStageFlags::COMPUTE)
                 && groups.supported_operations.contains(
-                    vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE,
+                    vk::SubgroupFeatureFlags::ARITHMETIC
+                        | vk::SubgroupFeatureFlags::SHUFFLE
+                        | vk::SubgroupFeatureFlags::BALLOT,
                 ) {
                 groups.subgroup_size
             } else {
