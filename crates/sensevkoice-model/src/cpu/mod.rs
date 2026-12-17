@@ -61,46 +61,6 @@ impl Block {
     }
 }
 
-// Process each query independently, reusing one score row per Rayon task.
-// Memory is O(T * workers) instead of O(T^2) for the full attention matrix.
-fn attention(qkv: &[f32], dst: &mut [f32]) {
-    let t = qkv.len() / 1536;
-    dst.par_chunks_exact_mut(128).enumerate().for_each_init(
-        || vec![0.; t],
-        |score, (idx, out)| {
-            let head = idx % 4 * 128;
-            let start = idx / 4 * 1536 + head;
-            let mut query = [0.; 128];
-            for (i, v) in query.iter_mut().enumerate() {
-                *v = qkv[start + i] * 128f32.sqrt().recip();
-            }
-            let mut max = f32::NEG_INFINITY;
-            for (s, row) in score.iter_mut().zip(qkv.chunks_exact(1536)) {
-                let key = &row[512 + head..512 + head + 128];
-                let mut sums = [0.; 8];
-                for (q, k) in query.chunks_exact(8).zip(key.chunks_exact(8)) {
-                    for j in 0..8 {
-                        sums[j] += q[j] * k[j];
-                    }
-                }
-                *s = sums.iter().sum();
-                max = max.max(*s);
-            }
-            let mut total = 0.;
-            for s in score.iter_mut() {
-                *s = (*s - max).exp();
-                total += *s;
-            }
-            out.fill(0.);
-            for (&s, row) in score.iter().zip(qkv.chunks_exact(1536)) {
-                let p = s / total;
-                for (v, &value) in out.iter_mut().zip(&row[1024 + head..]) {
-                    *v += p * value;
-                }
-            }
-        },
-    );
-}
 fn fsmn(qkv: &[f32], weights: &[f32], out: &mut [f32]) {
     let t = qkv.len() / 1536;
     out.par_chunks_exact_mut(512)
@@ -200,7 +160,7 @@ impl Encoder {
         norm.resize(input.len(), 0.);
         qkv.resize(t * 1536, 0.);
         context.resize(n, 0.);
-        intermediate.resize(t * 2048, 0.);
+        intermediate.resize((t * 2048).max(512 * (t * 2 + t.next_multiple_of(16))), 0.);
         for (i, b) in self.blocks.iter().enumerate() {
             if i == 50 {
                 self.after.apply(state, &mut norm[..n]);
@@ -209,7 +169,7 @@ impl Encoder {
             let x = if i == 0 { input } else { state.as_slice() };
             b.norm1.apply(x, &mut norm[..x.len()]);
             b.qkv.apply(&norm[..x.len()], qkv, packed);
-            attention(qkv, &mut norm[..n]);
+            gemm::attention(qkv, &mut norm[..n], intermediate);
             b.out.apply(&norm[..n], context, packed);
             fsmn(qkv, &b.memory, &mut norm[..n]);
             if let Some(f) = trace.as_mut() {
@@ -221,6 +181,7 @@ impl Encoder {
                 state[j] = if i == 0 { sum } else { state[j] + sum };
             }
             b.norm2.apply(state, &mut norm[..n]);
+            let intermediate = &mut intermediate[..t * 2048];
             b.up.apply(&norm[..n], intermediate, packed);
             for v in intermediate.iter_mut() {
                 *v = v.max(0.);
