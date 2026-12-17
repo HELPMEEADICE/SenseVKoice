@@ -94,6 +94,26 @@ fn norm(rt: &mut Runtime, r: &Reader, key: &str, n: usize) -> Result<Pair> {
         rt.upload(&param(r, &format!("{key}.bias"), &[n], false)?)?,
     ])
 }
+/// Convert staged half weights into per-channel signed byte panels.
+fn pack(rt: &mut Runtime, raw: &[u8], k: usize, n: usize) -> Result<(Buf, Buf)> {
+    ensure!(
+        raw.len() == k * n * 2 && k.is_multiple_of(4) && n.is_multiple_of(4),
+        "invalid packing shape"
+    );
+    let (src, offset) = rt.stage(raw)?;
+    ensure!(offset % 8 == 0, "misaligned quantization input");
+    let w = rt.alloc((k * n) as u64, false)?;
+    let scale = rt.alloc((n * 4) as u64, false)?;
+    rt.dispatch(
+        "pack",
+        spv!("pack"),
+        [0; 3],
+        [k as u32, n as u32 / 4, (offset / 8) as u32],
+        [(n as u32).div_ceil(256), 1, 1],
+        &[src, w, scale],
+    )?;
+    Ok((w, scale))
+}
 fn projection(
     rt: &mut Runtime,
     r: &Reader,
@@ -107,18 +127,7 @@ fn projection(
     let b = rt.upload(&param(r, &format!("{key}.bias"), &[n], h)?)?;
     let n = n.next_multiple_of(4);
     let (w, scale) = if int8 {
-        let (src, offset) = rt.stage(&raw)?;
-        ensure!(offset % 8 == 0, "misaligned quantization input");
-        let w = rt.alloc((k * n) as u64, false)?;
-        let scale = rt.alloc((n * 4) as u64, false)?;
-        rt.dispatch(
-            "pack",
-            spv!("pack"),
-            [0; 3],
-            [k as u32, n as u32 / 4, (offset / 8) as u32],
-            [(n as u32).div_ceil(256), 1, 1],
-            &[src, w, scale],
-        )?;
+        let (w, scale) = pack(rt, &raw, k, n)?;
         (w, Some(scale))
     } else {
         (rt.upload(&raw)?, None)

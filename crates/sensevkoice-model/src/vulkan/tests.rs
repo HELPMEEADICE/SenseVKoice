@@ -250,3 +250,69 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
     }
     Ok(())
 }
+/// Use values exactly representable at the dynamic quantization scale 1/32.
+/// This catches swapped bytes, unsigned accumulation, and row/column mixups.
+#[test]
+#[ignore = "requires Intel FP16 subgroups and signed integer dot products"]
+fn intel_signed_projection() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
+    ensure!(intel(&gpu) && gpu.dot, "Intel INT8 unavailable");
+    let m = 9usize;
+    let bits =
+        |data: &[f32]| -> Vec<u16> { data.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
+    for (k, n) in [(512usize, 2048usize), (2048, 512), (512, 96)] {
+        let mut rt = Runtime::new(gpu.clone())?;
+        rt.start_upload()?;
+        let mut a = vec![0f32; m * k];
+        let mut b = vec![0f32; k * n];
+        // Row and column zero exercise the zero-scale guard.
+        for i in 1..m {
+            for p in 0..k {
+                a[i * k + p] = ((p * 19 + i * 71) % 255) as f32 / 32. - 127. / 32.;
+            }
+        }
+        for j in 1..n {
+            for p in 0..k {
+                b[p * n + j] = ((p * 29 + j * 3) % 255) as f32 / 32. - 127. / 32.;
+            }
+        }
+        let src = rt.upload(bytemuck::cast_slice(&bits(&a)))?;
+        let bias = rt.upload(bytemuck::cast_slice(&bits(&vec![-0.5; n])))?;
+        let (w, scale) = pack(&mut rt, bytemuck::cast_slice(&bits(&b)), k, n)?;
+        rt.end_upload()?;
+        let p = Projection {
+            w,
+            b: bias,
+            k: k as u32,
+            n: n as u32,
+            h: true,
+            scale: Some(scale),
+        };
+        let linear = Linear {
+            t: m as u32,
+            subgroup: true,
+            quant: Some([
+                rt.alloc((m * k) as u64, false)?,
+                rt.alloc((m * 4) as u64, false)?,
+            ]),
+        };
+        let y = rt.alloc((2 * m * n) as u64, true)?;
+        rt.begin(false)?;
+        linear.run(&mut rt, "signed", src, &p, y, None)?;
+        rt.finish()?;
+        rt.submit()?;
+        let out = read_float(&rt, y, true)?;
+        for i in 0..m {
+            for j in 0..n {
+                let value = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum::<f32>() - 0.5;
+                let value = if n == 2048 { value.max(0.) } else { value };
+                assert_eq!(
+                    out[i * n + j],
+                    f16::from_f32(value).to_f32(),
+                    "{k} x {n}, i={i}, j={j}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
