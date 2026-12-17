@@ -17,7 +17,9 @@ parser.add_argument('--warmup', type=int, default=5)
 parser.add_argument('--iterations', type=int, default=30)
 parser.add_argument('--verify', action='store_true',
                     help='require stable tokens and matching recognition on the same GPU')
-parser.add_argument('--intel-int8',action='store_true')
+quant = parser.add_mutually_exclusive_group()
+quant.add_argument('--intel-int8', action='store_true', help='enable Intel INT8 only on the candidate')
+quant.add_argument('--both-int8', action='store_true', help='enable Intel INT8 on both builds')
 args = parser.parse_args()
 if args.pairs < 1 or args.warmup < 0 or not 1 <= args.iterations <= 100000:
     parser.error('require pairs >= 1, warmup >= 0 and iterations in 1..100000')
@@ -30,10 +32,13 @@ with args.output.open('x',encoding='utf-8') as stream:
             cmd = [exe,'benchmark','--backend','vulkan','--device',args.device,
                    '--precision',args.precision,'--input',args.input,'--warmup',str(args.warmup),
                    '--iterations',str(args.iterations),'--json']
-            if args.intel_int8 and label=="after": cmd.append("--intel-int8")
+            int8 = args.both_int8 or (args.intel_int8 and label == "after")
+            if int8:
+                cmd.append("--intel-int8")
             data = json.loads(subprocess.check_output(cmd))
             first = data["first"]
-            if args.intel_int8 and label=="after" and not first["int8_projections"]: raise RuntimeError(first)
+            if bool(first.get("int8_projections")) != int8:
+                raise RuntimeError(first)
             if first['precision'] != args.precision or first['backend'] != 'vulkan':
                 raise RuntimeError(first)
             print(pair,label,data['model_load_ms'],first['inference_ms'],data['inference'],flush=True)
