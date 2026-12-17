@@ -2,6 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #include "common.glsl"
+#ifdef DIRECT
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#endif
 #undef id
 layout(constant_id=0) const uint K=128;
 layout(constant_id=1) const uint N=128;
@@ -49,10 +52,16 @@ void main(){
             }
 #else
             V src=a[pos+h+u];
+#ifndef DIRECT
             uvec2 z=uvec2(packHalf2x16(vec2(src.xy)),packHalf2x16(vec2(src.zw)));
+#endif
             unroll_for(int j=0;j<ROWS;j++){
+#ifdef DIRECT
+                V x=subgroupBroadcast(src,j);
+#else
                 uvec2 v=subgroupBroadcast(z,j);
                 V x=V(unpackHalf2x16(v.x),unpackHalf2x16(v.y));
+#endif
                 unroll_for(uint p=0;p<4;p++){
                     V w=b[(4*(h+u)+p)*N+col];
                     if(mode==1 && u%2==1) other[j]=fma(V(x[p]),w,other[j]);

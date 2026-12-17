@@ -643,7 +643,9 @@ impl Linear {
         } else if sg {
             rt.dispatch(
                 label,
-                if narrow_sg {
+                if narrow_sg && rt.gpu.subgroup_f16 {
+                    spv!("direct")
+                } else if narrow_sg {
                     spv!("intel")
                 } else {
                     spv!("wide", p.h)

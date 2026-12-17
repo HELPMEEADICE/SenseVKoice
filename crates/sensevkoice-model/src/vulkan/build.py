@@ -23,6 +23,7 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("warp" + suffix, "av", *defs, "WARP")
     compile_shader("gemm" + suffix, "gemm", *defs, "ROWS=4")
     compile_shader("nv" + suffix, "gemm", *defs, "ROWS=2")
+compile_shader("direct", "intel", "HALF", "DIRECT", "ROWS=8")
 compile_shader("intel", "intel", "HALF", "ROWS=8")
 compile_shader("pack", "pack", "HALF")
 compile_shader("quant", "quant", "HALF")

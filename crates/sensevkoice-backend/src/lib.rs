@@ -45,6 +45,7 @@ pub struct Gpu {
     pub subgroup: u32,
     min_subgroup_size: u32,
     pub dot: bool,
+    pub subgroup_f16: bool,
     pub name: String,
     pub precision: Precision,
     _instance: Instance,
@@ -84,6 +85,7 @@ struct Entry {
     subgroup: u32,
     min_subgroup_size: u32,
     dot: bool,
+    subgroup_f16: bool,
     properties: vk::PhysicalDeviceProperties,
 }
 
@@ -215,6 +217,7 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
                 bits: q.timestamp_valid_bits,
                 subgroup,
                 min_subgroup_size: control.min_subgroup_size,
+                subgroup_f16: f12.shader_subgroup_extended_types != 0,
                 dot: f13.shader_integer_dot_product != 0,
                 properties: p,
             });
@@ -274,7 +277,9 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
         .queue_priorities(&priorities)];
     let mut f11 =
         vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(e.adapter.fp16);
-    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().shader_float16(e.adapter.fp16);
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+        .shader_float16(e.adapter.fp16)
+        .shader_subgroup_extended_types(e.subgroup_f16);
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(e.dot);
     let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
     let v = owner.version.min(e.properties.api_version);
@@ -299,6 +304,7 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
             subgroup: e.subgroup,
             min_subgroup_size: e.min_subgroup_size,
             dot: e.dot,
+            subgroup_f16: e.subgroup_f16,
             timestamp_bits: e.bits,
             name: e.adapter.name.clone(),
             precision: if e.adapter.fp16 {
