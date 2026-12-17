@@ -335,18 +335,21 @@ impl Encoder {
             let intel_attention = rt.gpu.properties.vendor_id == 0x8086
                 && rt.gpu.subgroup >= 8
                 && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2;
+            let short = warp && h && t <= 128;
             rt.dispatch(
                 "qk",
                 if intel_attention {
                     spv!("intel_qk", h)
+                } else if short {
+                    spv!("nv_short")
                 } else {
                     spv!("qk", h)
                 },
                 [0; 3],
                 params,
                 [
-                    t.div_ceil(16),
-                    t.div_ceil(if intel_attention { 8 } else { 16 }),
+                    t.div_ceil(if short { 8 } else { 16 }),
+                    t.div_ceil(if short || intel_attention { 8 } else { 16 }),
                     4,
                 ],
                 &[qkv, scores],

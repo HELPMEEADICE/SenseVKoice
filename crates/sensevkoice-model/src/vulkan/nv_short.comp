@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+RO(0,V,qkv); RW(1,float,s);
+layout(local_size_x=8,local_size_y=8) in;
+// Short utterances need more tiles to keep the SMs populated. Skew the
+// shared stride by one vector so keys do not all occupy the same banks.
+shared V q[8*33],k[8*33];
+void main(){
+    uint c=lane%32;
+    unroll_for(uint i=0;i<8;i+=2){
+        uint r=lane/32+i;
+        q[r*33+c]=qkv[min(g.y*8+r,t-1)*384+g.z*32+c];
+        k[r*33+c]=qkv[min(g.x*8+r,t-1)*384+128+g.z*32+c];
+    }
+    barrier();
+    if(id.x>=t||id.y>=t)return;
+    vec4 a=vec4(0);
+    for(uint i=0;i<32;i+=8){
+        unroll_for(uint j=0;j<8;j++)
+            a=fma(vec4(q[gl_LocalInvocationID.y*33+i+j]),vec4(k[gl_LocalInvocationID.x*33+i+j]),a);
+    }
+    s[(g.z*t+id.y)*t+id.x]=dot(a,vec4(.088388347648));
+}
