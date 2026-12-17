@@ -622,7 +622,7 @@ impl Linear {
         let params = [t, 0, 0];
         let groups = p.n.div_ceil(64);
         // intel.comp swaps the grid axes for the vocabulary projection.
-        let subgroup_grid = if p.n > 2048 {
+        let subgroup_grid = if p.n > 2048 && p.scale.is_none() {
             [t.div_ceil(8), groups, 1]
         } else {
             [groups, t.div_ceil(8), 1]
@@ -643,7 +643,13 @@ impl Linear {
             let narrow = p.n == 512 && t <= 48;
             rt.dispatch(
                 label,
-                if narrow { spv!("dot4") } else { spv!("dot8") },
+                if narrow {
+                    spv!("dot4")
+                } else if p.n == 512 {
+                    spv!("dot_single")
+                } else {
+                    spv!("dot8")
+                },
                 spec,
                 params,
                 if narrow {

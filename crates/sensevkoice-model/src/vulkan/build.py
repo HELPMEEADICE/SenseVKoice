@@ -31,6 +31,7 @@ compile_shader("quant", "quant", "HALF")
 for rows in (4, 8):
     compile_shader(f"dot{rows}", "intel", "HALF", "DOT", f"ROWS={rows}")
 
+compile_shader("dot_single", "intel", "HALF", "DOT", "ROWS=8", "SINGLE")
 compile_shader("softmax", "softmax")
 for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("intel_norm" + suffix, "norm_sg", *defs, "LANES=8")

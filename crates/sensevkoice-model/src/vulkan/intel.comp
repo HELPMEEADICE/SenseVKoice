@@ -31,21 +31,33 @@ RO(1,V,b);
 RO(2,V,bias); RW(3,V,y);
 layout(local_size_x=16) in;
 void main(){
+#ifdef WIDE
     // Large vocabulary panels exceed the last-level cache. Visit all
     // time tiles of one panel before moving to the next 64 columns.
     uint base=(N>512?g.x:g.y)*ROWS;
     uint channel=N>512?g.y*16+lane:gl_GlobalInvocationID.x;
+#else
+    uint base=gl_GlobalInvocationID.y*ROWS;
+#define channel gl_GlobalInvocationID.x
+#endif
     uint pos=min(base+gl_SubgroupInvocationID%ROWS,t-1)*K;
     uint col=min(channel,N-1);
     A acc[ROWS], other[ROWS];
     unroll_for(uint j=0;j<ROWS;j++){acc[j]=A(0);other[j]=A(0);}
-    for(uint h=0;h<K;h+=4){
+#ifdef SINGLE
+    // The narrow INT8 output projections keep one packed K step live.
+    // Multiple live steps changed dequantization rounding on Intel.
+    const uint step=1;
+#else
+    const uint step=4;
+#endif
+    for(uint h=0;h<K;h+=step){
 #ifdef PAIRED
         // K counts four-half vectors. Every supported K is a multiple
         // of four, so both 128-bit loads stay within this row.
         uvec4 a0=a[(pos+h)/2], a1=a[(pos+h)/2+1];
 #endif
-        unroll_for(uint u=0;u<4;u++){
+        unroll_for(uint u=0;u<step;u++){
 #ifdef DOT
             uint z=a[pos+h+u];
             uvec4 w=b[N%16==0?col/16*(K*16)+(h+u)*16+col%16:(h+u)*N+col];
