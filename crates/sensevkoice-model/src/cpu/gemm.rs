@@ -27,7 +27,7 @@ impl Projection {
                 let col = index * N;
                 for (row, dst) in rows
                     .chunks_exact(n)
-                    .zip(panel[row0 * N..].chunks_exact_mut(N))
+                    .zip(panel[row0 * N..].as_chunks_mut::<N>().0)
                 {
                     if col + N <= n {
                         dst.copy_from_slice(&row[col..col + N]);
