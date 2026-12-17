@@ -59,3 +59,12 @@ python tools/bench/native_trace.py target/release/examples/compare.exe scratch/n
 ```
 
 The matrix repeats the resampled Chinese fixture to the requested duration. Each cell launches a separate process with one first inference, five warmups and 30 measured calls. The default CPU thread count is four. Use --cases or --seconds to isolate a regression. The summary reports positive latency reduction for faster candidates. Use paired.py to retest borderline changes. Replay checks both language modes, ITN-off Chinese and the sequence of all partial and final events from stdin. Trace runs include a separate check of uninstrumented prediction. The original compare executable emits 212 tensors and lacks the final norm hook. The new exporter and compare program include 213. WDDM values are sampled per PID and adapter, in separate runs, so a missed allocation can underestimate the true peak. Dedicated and shared peaks can occur at different times.
+
+### Repeated streaming
+
+Feed 5 s of mono, 16 kHz PCM16 from scratch/5.wav followed by 1 s of silence for each utterance. The script writes 100 ms chunks as fast as the child can consume them and times each final event. Timing includes backpressure, partial inference and JSON parsing. The first utterance includes process initialization. A single CLI process then receives five warmups and 30 timed utterances. Each event sequence is compared with the same utterance in the original run. One-shot replay separately checks EOF on the unmodified waveform.
+
+```sh
+python tools/bench/native_stream.py scratch/original.exe scratch/stream-base
+python tools/bench/native_stream.py target/release/sensevkoice.exe scratch/stream-new --reference scratch/stream-base
+```

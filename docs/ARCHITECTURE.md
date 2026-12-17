@@ -29,11 +29,11 @@ The CPU packs projection weights at load time. Runtime feature detection selects
 
 ### Vulkan execution
 
-The backend dynamically loads the system Vulkan library. Device selection and creation share one physical-device inventory. FP32 targets Vulkan 1.1, FP16 requires Vulkan 1.2 with half arithmetic and 16-bit storage, and integer dot products use Vulkan 1.3. Hardware capabilities and precision determine which pipelines are created. The model owns buffers, descriptors, pipelines and a single compute queue. Barriers order dependent operations. A fence protects host readback and command buffer reuse. Single-queue execution needs no inter-queue semaphore.
+The backend dynamically loads the system Vulkan library. Device selection and creation share one physical-device inventory. FP32 targets Vulkan 1.1, FP16 requires Vulkan 1.2 with half arithmetic and 16-bit storage, and integer dot products use Vulkan 1.3. Hardware capabilities and precision determine which pipelines are created. The model owns buffers, descriptors, pipelines and a single compute queue. Barriers order dependent operations. Up to four frame lengths share scratch buffers while retaining separate command recordings. A fence protects host readback and command buffer reuse. Single-queue execution needs no inter-queue semaphore.
 
 ### Shader development
 
-Cargo embeds checked-in SPIR-V. For shader changes, install glslangValidator, spirv-opt and spirv-val and run the following from the repository root. Commit both source and regenerated modules. Tool versions can affect binary output.
+Cargo embeds checked-in SPIR-V. See the [kernel guide](../crates/sensevkoice-model/src/vulkan/README.md) for layouts, compiler versions and synchronization tests. For shader changes, install glslangValidator, spirv-opt and spirv-val and run the following from the repository root. Commit both source and regenerated modules. Tool versions can affect binary output.
 
 ```sh
 python crates/sensevkoice-model/src/vulkan/build.py
