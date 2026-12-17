@@ -42,3 +42,4 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
 
 
 compile_shader("nv_short", "nv_short", "HALF")
+compile_shader("nv_tiny", "nv_tiny", "HALF")

@@ -342,56 +342,67 @@ impl Encoder {
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
             let intel_attention = rt.gpu.supports_intel_subgroups();
             let short = warp && h && t <= 128;
-            rt.dispatch(
-                "qk",
-                if intel_attention {
-                    spv!("intel_qk", h)
-                } else if short {
-                    spv!("nv_short")
-                } else {
-                    spv!("qk", h)
-                },
-                [0; 3],
-                params,
-                [
-                    t.div_ceil(if short { 8 } else { 16 }),
-                    t.div_ceil(if short || intel_attention { 8 } else { 16 }),
-                    4,
-                ],
-                &[qkv, scores],
-            )?;
-            if intel_attention {
+            if short && t <= 32 {
                 rt.dispatch(
-                    "softmax",
-                    spv!("softmax"),
+                    "short_attention",
+                    spv!("nv_tiny"),
                     [0; 3],
                     params,
-                    [4 * t, 1, 1],
-                    &[scores],
-                )?;
-                rt.dispatch(
-                    "av",
-                    spv!("intel_av", h),
-                    [0; 3],
-                    params,
-                    [8, t.div_ceil(8), 1],
-                    &[qkv, scores, att],
+                    [4, t, 1],
+                    &[qkv, att],
                 )?;
             } else {
                 rt.dispatch(
-                    "softmax_av",
-                    if warp { spv!("warp", h) } else { spv!("av", h) },
-                    // Preserve every key. Bucket the shared softmax row so short
-                    // utterances can keep more warps resident on the SM.
-                    if warp {
-                        [t.next_power_of_two().max(128), 0, 0]
+                    "qk",
+                    if intel_attention {
+                        spv!("intel_qk", h)
+                    } else if short {
+                        spv!("nv_short")
                     } else {
-                        [0; 3]
+                        spv!("qk", h)
                     },
+                    [0; 3],
                     params,
-                    [4, t, 1],
-                    &[qkv, scores, att],
+                    [
+                        t.div_ceil(if short { 8 } else { 16 }),
+                        t.div_ceil(if short || intel_attention { 8 } else { 16 }),
+                        4,
+                    ],
+                    &[qkv, scores],
                 )?;
+                if intel_attention {
+                    rt.dispatch(
+                        "softmax",
+                        spv!("softmax"),
+                        [0; 3],
+                        params,
+                        [4 * t, 1, 1],
+                        &[scores],
+                    )?;
+                    rt.dispatch(
+                        "av",
+                        spv!("intel_av", h),
+                        [0; 3],
+                        params,
+                        [8, t.div_ceil(8), 1],
+                        &[qkv, scores, att],
+                    )?;
+                } else {
+                    rt.dispatch(
+                        "softmax_av",
+                        if warp { spv!("warp", h) } else { spv!("av", h) },
+                        // Preserve every key. Bucket the shared softmax row so short
+                        // utterances can keep more warps resident on the SM.
+                        if warp {
+                            [t.next_power_of_two().max(128), 0, 0]
+                        } else {
+                            [0; 3]
+                        },
+                        params,
+                        [4, t, 1],
+                        &[qkv, scores, att],
+                    )?;
+                }
             }
             linear.run(rt, "output", att, &b.out, context, None)?;
             capture(rt, format!("attention{i}"), context, h)?;
@@ -682,7 +693,7 @@ impl Linear {
             )?;
         } else {
             let narrow = rt.gpu.nvidia_tiles()
-                && p.n == 512
+                && (p.n == 512 || (p.h && t <= 32 && p.n <= 2048))
                 && p.k.is_multiple_of(32)
                 && rt.gpu.properties.limits.max_compute_shared_memory_size >= 18432;
             rt.dispatch(

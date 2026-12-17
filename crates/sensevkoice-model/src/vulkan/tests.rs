@@ -322,3 +322,58 @@ fn intel_signed_projection() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NVIDIA subgroup operations and FP16"]
+fn tiny_attention_matches_two_dispatches() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
+    ensure!(
+        gpu.precision == Precision::Fp16 && gpu.nvidia_tiles() && gpu.subgroup == 32,
+        "NVIDIA FP16 warp required"
+    );
+    let mut rt = Runtime::new(gpu)?;
+    for t in [5u32, 16, 21, 31, 32] {
+        let bits: Vec<_> = (0..t * 1536)
+            .map(|i| f16::from_f32(((i * 37 % 239) as f32 - 119.) / 128.).to_bits())
+            .collect();
+        let input = rt.alloc(bits.len() as u64 * 2, true)?;
+        rt.write(input, 0, bytemuck::cast_slice(&bits))?;
+        let scores = rt.alloc(16 * u64::from(t * t), false)?;
+        let bytes = u64::from(t) * 1024;
+        let expected = rt.alloc(bytes, true)?;
+        let fused = rt.alloc(bytes, true)?;
+        rt.begin(false)?;
+        let params = [t, 0, 0];
+        rt.dispatch(
+            "qk",
+            spv!("nv_short"),
+            [0; 3],
+            params,
+            [t.div_ceil(8), t.div_ceil(8), 4],
+            &[input, scores],
+        )?;
+        rt.dispatch(
+            "softmax_av",
+            spv!("warp16"),
+            [128, 0, 0],
+            params,
+            [4, t, 1],
+            &[input, scores, expected],
+        )?;
+        rt.dispatch(
+            "short_attention",
+            spv!("nv_tiny"),
+            [0; 3],
+            params,
+            [4, t, 1],
+            &[input, fused],
+        )?;
+        rt.finish()?;
+        rt.submit()?;
+        let reference = rt.read(expected, bytes as usize)?;
+        let actual = rt.read(fused, bytes as usize)?;
+        let first = actual.iter().zip(&reference).position(|(a, b)| a != b);
+        ensure!(first.is_none(), "T={t} mismatch at byte {first:?}");
+    }
+    Ok(())
+}
