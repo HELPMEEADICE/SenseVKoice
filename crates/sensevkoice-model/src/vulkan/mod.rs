@@ -289,7 +289,11 @@ impl Encoder {
             if i == 50 {
                 rt.dispatch(
                     "after_norm",
-                    spv!("norm", false),
+                    if self.subgroup {
+                        spv!("intel_norm", false)
+                    } else {
+                        spv!("norm", false)
+                    },
                     [0; 3],
                     [t, 128, 0],
                     grid,
@@ -300,7 +304,13 @@ impl Encoder {
             let src = if i == 0 { input } else { dst };
             rt.dispatch(
                 "norm1",
-                spv!("norm", h),
+                if self.subgroup && i > 0 {
+                    spv!("intel_norm", h)
+                } else if warp && h && i > 0 {
+                    spv!("nv_norm", h)
+                } else {
+                    spv!("norm", h)
+                },
                 [0; 3],
                 [t, b.qkv.k / 4, 0],
                 grid,
@@ -372,7 +382,13 @@ impl Encoder {
             capture(rt, format!("fsmn{i}"), memory, false)?;
             rt.dispatch(
                 "norm2",
-                spv!("norm", b.up.h),
+                if self.subgroup {
+                    spv!("intel_norm", b.up.h)
+                } else if warp && b.up.h {
+                    spv!("nv_norm", b.up.h)
+                } else {
+                    spv!("norm", b.up.h)
+                },
                 [0; 3],
                 [t, 128, 0],
                 grid,

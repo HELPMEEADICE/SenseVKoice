@@ -31,6 +31,8 @@ for rows in (4, 8):
 
 compile_shader("softmax", "softmax")
 for suffix, defs in [("32", []), ("16", ["HALF"])]:
+    compile_shader("intel_norm" + suffix, "norm_sg", *defs, "LANES=8")
+    compile_shader("nv_norm" + suffix, "norm_sg", *defs, "LANES=32")
     compile_shader("intel_qk" + suffix, "intel_qk", *defs)
     compile_shader("intel_av" + suffix, "intel_av", *defs)
     compile_shader("wide" + suffix, "intel", *defs, "WIDE", "ROWS=8")
