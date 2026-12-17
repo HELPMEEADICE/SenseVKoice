@@ -144,10 +144,16 @@ impl Encoder {
         );
         let t = input.len() / 560;
         let n = t * 512;
-        let mut guard = self
-            .work
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CPU workspace unavailable"))?;
+        // A trace callback may run another prediction on the same model.
+        // Use temporary storage on contention to avoid locking recursively
+        // or blocking a Rayon worker needed by the current prediction.
+        let mut temporary = Workspace::default();
+        let mut guard = match self.work.try_lock() {
+            Ok(guard) => Some(guard),
+            // Every live activation is overwritten before use on each run.
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
         let Workspace {
             state,
             norm,
@@ -155,7 +161,7 @@ impl Encoder {
             context,
             intermediate,
             packed,
-        } = &mut *guard;
+        } = guard.as_deref_mut().unwrap_or(&mut temporary);
         state.resize(n, 0.);
         norm.resize(input.len(), 0.);
         qkv.resize(t * 1536, 0.);
@@ -208,5 +214,48 @@ impl Encoder {
         } else {
             Ok(Output::Ids(self.ctc.ids(h, packed)?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fsmn_tap_order_and_zero_padding() {
+        let mut weights = vec![0.; 11 * 512];
+        for (tap, row) in weights.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            row[0] = (tap + 1) as f32;
+        }
+        for t in [1usize, 4, 11, 17] {
+            let mut qkv = vec![0.; 1536 * t];
+            let mut output = vec![f32::NAN; 512 * t];
+            for i in 0..t {
+                qkv[i * 1536 + 1024] = (i + 1) as f32;
+                qkv[i * 1536 + 1025] = 4.;
+            }
+            fsmn(&qkv, &weights, &mut output);
+            for (r, row) in output.as_chunks::<512>().0.iter().enumerate() {
+                let sum = (0..11)
+                    .filter_map(|tap| {
+                        let frame = (r + tap).checked_sub(5)?;
+                        (frame < t).then_some((frame + 1) * (tap + 1))
+                    })
+                    .sum::<usize>();
+                assert_eq!(row[0], (sum + r + 1) as f32);
+                assert_eq!(row[1], 4.);
+                assert!(row[2..].iter().all(|&v| v == 0.));
+            }
+        }
+    }
+    #[test]
+    fn norm_constant_input_and_affine() {
+        let norm = Norm {
+            scale: vec![2., 3.],
+            bias: vec![4., 5.],
+        };
+        let mut y = [0.; 4];
+        norm.apply(&[3., 3., -2., 2.], &mut y);
+        assert_eq!(&y[..2], &[4., 5.]);
+        assert!((y[2] - 2.).abs() < 1e-5 && (y[3] - 8.).abs() < 1e-5);
     }
 }
