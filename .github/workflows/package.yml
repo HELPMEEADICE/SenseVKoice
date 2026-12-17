@@ -1,4 +1,4 @@
-name: Build offline bundles
+name: Build CLI bundles
 
 on:
   workflow_dispatch:
@@ -42,15 +42,11 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build CLI
         run: cargo build --locked --release --target "$TARGET" --bin sensevkoice
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Download and verify offline model
-        run: python tools/download.py "$BUNDLE/models/sensevoice-small"
       - name: Check executable and create archive
         run: |
           exe=sensevkoice
           if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
+          mkdir "$BUNDLE"
           cp "target/$TARGET/release/$exe" LICENSE "$BUNDLE/"
           (cd "$BUNDLE" && "./$exe" info)
           7z a -t7z -mx=3 "$BUNDLE.7z" "$BUNDLE"
