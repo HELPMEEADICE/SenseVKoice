@@ -48,13 +48,20 @@ pub struct Gpu {
     pub subgroup_f16: bool,
     pub name: String,
     pub precision: Precision,
+    portable: bool,
     _instance: Instance,
 }
 impl Gpu {
+    /// Diagnostic portable execution preserves device identity and precision.
+    pub fn nvidia_tiles(&self) -> bool {
+        !self.portable && self.properties.vendor_id == 0x10de
+    }
+
     /// Intel projection modules target Vulkan 1.2 / SPIR-V 1.5. The
     /// instance may negotiate a lower version than the hardware advertises.
     pub fn supports_intel_subgroups(&self) -> bool {
-        self.properties.vendor_id == 0x8086
+        !self.portable
+            && self.properties.vendor_id == 0x8086
             && self._instance.version.min(self.properties.api_version) >= vk::API_VERSION_1_2
             && self.subgroup >= 8
     }
@@ -312,6 +319,7 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
             } else {
                 Precision::Fp32
             },
+            portable: std::env::var_os("SVK_PORTABLE").is_some(),
             _instance: owner,
         }))
     }

@@ -22,6 +22,11 @@ environment. Compiler versions can change the resulting bytes. Commit source
 and module changes together. A normal release build requires none of these
 shader tools.
 
+Set `SVK_PORTABLE=1` before opening the GPU to exercise the portable FP32
+or mixed FP16 shaders on Intel or NVIDIA hardware. This skips vendor-specific
+tiles and subgroup kernels, so the Intel INT8 option is unavailable. Unset
+the variable to restore normal dispatch.
+
 ## Data and synchronization
 
 * Rows are contiguous. Projection weights are K by N. Specialization IDs

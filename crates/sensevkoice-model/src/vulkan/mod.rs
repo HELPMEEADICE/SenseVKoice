@@ -306,7 +306,7 @@ impl Encoder {
             subgroup: self.subgroup,
             quant,
         };
-        let warp = rt.gpu.properties.vendor_id == 0x10de && rt.gpu.subgroup == 32;
+        let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
@@ -656,7 +656,7 @@ impl Linear {
                 &[x, p.w, p.b, y],
             )?;
         } else {
-            let narrow = rt.gpu.properties.vendor_id == 0x10de
+            let narrow = rt.gpu.nvidia_tiles()
                 && p.n == 512
                 && p.k.is_multiple_of(32)
                 && rt.gpu.properties.limits.max_compute_shared_memory_size >= 18432;
