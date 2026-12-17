@@ -143,3 +143,110 @@ fn fsmn_edges_and_residual() -> Result<()> {
         Ok(())
     })
 }
+/// Reference checks for local developer hardware. Inputs are the original
+/// model directory and normalized features emitted by the audio exporter.
+#[test]
+#[ignore = "requires SVK_TEST_MODEL_DIR, SVK_TEST_CMVN and Vulkan compute"]
+fn fp32_trace_and_recording_reuse() -> Result<()> {
+    let dir = std::env::var("SVK_TEST_MODEL_DIR")?;
+    let dir = Path::new(&dir);
+    let raw = std::fs::read(std::env::var("SVK_TEST_CMVN")?)?;
+    ensure!(
+        raw.len().is_multiple_of(560 * 4) && raw.len() >= 560 * 4 * 8,
+        "invalid test CMVN"
+    );
+    let x = Features {
+        frames: raw.len() / (560 * 4),
+        data: raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect(),
+    };
+    let mut reference = BTreeMap::new();
+    let cpu = Model::load_cpu(dir)?;
+    let predict = |model: &Model, x: &Features| model.predict(x, Language::Auto, true);
+    let expected = predict(&cpu, &x)?;
+    cpu.trace(&x, Language::Auto, true, |name, v| {
+        reference.insert(name.to_owned(), v.to_owned());
+        Ok(())
+    })?;
+    drop(cpu);
+    let index = std::env::var("SVK_TEST_GPU")
+        .unwrap_or_else(|_| "0".to_owned())
+        .parse()?;
+    let gpu = sensevkoice_backend::open(&Device::Vulkan(index), Precision::Fp32)?;
+    let timestamps = gpu.timestamp_bits > 0;
+    let model = Model::load_vulkan(dir, gpu, false)?;
+    let first = predict(&model, &x)?;
+    let collapse = |mut ids: Vec<usize>| {
+        ids.dedup();
+        ids.retain(|&id| id != 0);
+        ids
+    };
+    eprintln!(
+        "frame agreement {}/{}",
+        first.iter().zip(&expected).filter(|(a, b)| a == b).count(),
+        expected.len()
+    );
+    assert_eq!(collapse(first.clone()), collapse(expected));
+    let mut checked = 0;
+    let mut failed = vec![];
+    model.trace(&x, Language::Auto, true, |name, values| {
+        if name == "attention0" {
+            // Verify the diagnostic callback can re-enter the same model.
+            assert_eq!(predict(&model, &x)?, first);
+        }
+        let wanted = reference
+            .remove(name)
+            .with_context(|| format!("unexpected trace {name}"))?;
+        assert_eq!(wanted.len(), values.len());
+        let (mut max, mut err, mut scale, mut dot, mut a2, mut b2) = (0f64, 0., 0., 0., 0., 0.);
+        for (&a, &b) in wanted.iter().zip(values) {
+            let (a, b) = (a as f64, b as f64);
+            let d = (a - b).abs();
+            max = max.max(d);
+            err += d;
+            scale += a.abs();
+            dot += a * b;
+            a2 += a * a;
+            b2 += b * b;
+        }
+        let cosine = dot / (a2 * b2).sqrt();
+        println!(
+            "{name},{max:.9},{:.9},{:.9},{cosine:.10}",
+            err / values.len() as f64,
+            err / scale.max(1e-12)
+        );
+        if !cosine.is_finite() || cosine < 0.9999 {
+            failed.push(name.to_owned());
+        }
+        checked += 1;
+        Ok(())
+    })?;
+    assert!(reference.is_empty());
+    assert_eq!(checked, 213);
+    assert!(failed.is_empty(), "tensor cosine below 0.9999: {failed:?}");
+    for delta in [0, 1, 2, 3, 1, 0, 4, 0] {
+        let frames = x.frames - delta;
+        let shortened = Features {
+            frames,
+            data: x.data[..frames * 560].to_vec(),
+        };
+        let prediction = predict(&model, &shortened)?;
+        if delta == 0 {
+            assert_eq!(prediction, first);
+        }
+        assert_eq!(prediction.len(), frames + 4);
+    }
+    if timestamps {
+        for _ in 0..2 {
+            let totals = model.profile_encoder()?;
+            assert!(totals["qkv"] > 0.);
+        }
+        assert_eq!(predict(&model, &x)?, first);
+    }
+    Ok(())
+}
