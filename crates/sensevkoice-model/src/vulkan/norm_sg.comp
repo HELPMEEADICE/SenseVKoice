@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+RO(0,vec4,x); RO(1,vec4,w); RO(2,vec4,b); RW(3,V,y);
+// Preserve the checkpoint's 512-column reduction order. Intel folds
+// offsets 64, 32, 16, 8 locally. NVIDIA folds 64 and 32 before shuffling.
+#define COUNT (128/LANES)
+layout(local_size_x=LANES) in;
+float reduce(vec4 partial[COUNT/4]){
+#if LANES == 8
+    vec4 v=(partial[0]+partial[2])+(partial[1]+partial[3]);
+#else
+    vec4 v=partial[0];
+#endif
+    vec2 pair=v.xy+v.zw;
+    float sum=pair.x+pair.y;
+#if LANES == 32
+    sum+=subgroupShuffleXor(sum,16);
+    sum+=subgroupShuffleXor(sum,8);
+#endif
+    sum+=subgroupShuffleXor(sum,4);
+    sum+=subgroupShuffleXor(sum,2);
+    sum+=subgroupShuffleXor(sum,1);
+    return sum;
+}
+void main(){
+    uint base=g.x*128+gl_SubgroupInvocationID;
+    vec4 src[COUNT];
+    vec4 partial[COUNT/4];
+    unroll_for(uint i=0;i<COUNT;i++){
+        src[i]=x[base+LANES*i];
+        partial[i/4][i%4]=dot(src[i],vec4(1));
+    }
+    float mean=reduce(partial)/512.;
+    unroll_for(uint i=0;i<COUNT;i++){
+        src[i]-=mean;
+        partial[i/4][i%4]=dot(src[i],src[i]);
+    }
+    float inv=inversesqrt(reduce(partial)/512.+1e-5);
+    unroll_for(uint i=0;i<COUNT;i++){
+        uint ch=gl_SubgroupInvocationID+LANES*i;
+        y[base+LANES*i]=V(src[i]*inv*w[ch]+b[ch]);
+    }
+}
