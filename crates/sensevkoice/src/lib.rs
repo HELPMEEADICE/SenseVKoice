@@ -185,18 +185,20 @@ impl Recognizer {
         let c = config.build()?;
         let frontend = audio::Frontend::load(&c.model_dir)?;
         let decoder = decoder::Decoder::load(&c.model_dir)?;
-        let session = if c.device == Device::Cpu {
-            Session::cpu(&c.model_dir, None)?
-        } else {
-            match guarded(|| Session::gpu(&c)) {
-                Ok(s) => s,
-                Err(e) if c.cpu_fallback => Session::cpu(&c.model_dir, Some(format!("{e:#}")))?,
-                Err(e) => return Err(e),
-            }
-        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(c.threads)
             .build()?;
+        let session = if c.device == Device::Cpu {
+            pool.install(|| Session::cpu(&c.model_dir, None))?
+        } else {
+            match guarded(|| Session::gpu(&c)) {
+                Ok(s) => s,
+                Err(e) if c.cpu_fallback => {
+                    pool.install(|| Session::cpu(&c.model_dir, Some(format!("{e:#}"))))?
+                }
+                Err(e) => return Err(e),
+            }
+        };
         Ok(Self {
             config: c,
             frontend,
@@ -258,7 +260,9 @@ impl Recognizer {
                 match predict(&session) {
                     Ok(ids) => ids,
                     Err(e) if c.cpu_fallback && parts.is_empty() => {
-                        *session = Session::cpu(&c.model_dir, Some(format!("{e:#}")))?;
+                        *session = self
+                            .pool
+                            .install(|| Session::cpu(&c.model_dir, Some(format!("{e:#}"))))?;
                         self.pool.install(|| predict(&session))?
                     }
                     Err(e) => return Err(e),

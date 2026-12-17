@@ -41,22 +41,31 @@ struct Block {
     down: Projection,
 }
 
-fn projection(reader: &Reader, prefix: &str, k: usize, n: usize) -> Result<Projection> {
-    let w = reader.values(&format!("{prefix}.weight"), &[k, n])?;
+fn projection(
+    reader: &Reader,
+    scratch: &mut Vec<f32>,
+    prefix: &str,
+    k: usize,
+    n: usize,
+) -> Result<Projection> {
+    let name = format!("{prefix}.weight");
+    let (dtype, lo, len) = reader.tensor(&name, &[k, n])?;
+    ensure!(dtype == super::Dtype::F32, "expected FP32 for {name}");
+    reader.read_f32(&name, lo, len, scratch)?;
     let b = reader.values(&format!("{prefix}.bias"), &[n])?;
-    Ok(Projection::pack(k, &w, b))
+    Ok(Projection::pack(k, &scratch[..len / 4], b))
 }
 
 impl Block {
-    fn load(r: &Reader, p: &str, k: usize) -> Result<Self> {
+    fn load(r: &Reader, scratch: &mut Vec<f32>, p: &str, k: usize) -> Result<Self> {
         Ok(Self {
             norm1: Norm::load(r, &format!("{p}.norm1"), k)?,
             norm2: Norm::load(r, &format!("{p}.norm2"), 512)?,
-            qkv: projection(r, &format!("{p}.self_attn.linear_q_k_v"), k, 1536)?,
-            out: projection(r, &format!("{p}.self_attn.linear_out"), 512, 512)?,
+            qkv: projection(r, scratch, &format!("{p}.self_attn.linear_q_k_v"), k, 1536)?,
+            out: projection(r, scratch, &format!("{p}.self_attn.linear_out"), 512, 512)?,
             memory: r.values(&format!("{p}.self_attn.fsmn_block.weight"), &[11, 512])?,
-            up: projection(r, &format!("{p}.feed_forward.w_1"), 512, 2048)?,
-            down: projection(r, &format!("{p}.feed_forward.w_2"), 2048, 512)?,
+            up: projection(r, scratch, &format!("{p}.feed_forward.w_1"), 512, 2048)?,
+            down: projection(r, scratch, &format!("{p}.feed_forward.w_2"), 2048, 512)?,
         })
     }
 }
@@ -99,18 +108,26 @@ pub(super) struct Encoder {
 }
 impl Encoder {
     pub(super) fn load(r: &Reader) -> Result<Self> {
-        let mut blocks = Vec::with_capacity(70);
-        blocks.push(Block::load(r, "encoder.encoders0.0", 560)?);
-        for (stack, count) in [("encoders", 49), ("tp_encoders", 20)] {
-            for i in 0..count {
-                blocks.push(Block::load(r, &format!("encoder.{stack}.{i}"), 512)?);
-            }
-        }
+        // Indexed collection keeps SANM order independent of completion order.
+        let blocks = (0..70usize)
+            .into_par_iter()
+            .with_min_len(4)
+            .map_init(Vec::new, |scratch, index| match index {
+                0 => Block::load(r, scratch, "encoder.encoders0.0", 560),
+                1..=49 => Block::load(r, scratch, &format!("encoder.encoders.{}", index - 1), 512),
+                _ => Block::load(
+                    r,
+                    scratch,
+                    &format!("encoder.tp_encoders.{}", index - 50),
+                    512,
+                ),
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             blocks,
             after: Norm::load(r, "encoder.after_norm", 512)?,
             tp: Norm::load(r, "encoder.tp_norm", 512)?,
-            ctc: projection(r, "ctc.ctc_lo", 512, 25055)?,
+            ctc: projection(r, &mut Vec::new(), "ctc.ctc_lo", 512, 25055)?,
             work: Mutex::default(),
         })
     }

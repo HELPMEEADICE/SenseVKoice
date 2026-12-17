@@ -18,17 +18,22 @@ impl Projection {
         assert_eq!(weights.len(), n * k);
         let padded = n.next_multiple_of(N);
         bias.resize(padded, 0.);
-        let mut panels = Vec::with_capacity(k * padded);
-        for offset in (0..padded).step_by(N) {
-            let width = (n - offset).min(N);
-            if width == N {
-                for row in weights.chunks_exact(n) {
-                    panels.extend_from_slice(&row[offset..offset + N]);
-                }
-            } else {
-                for row in weights.chunks_exact(n) {
-                    panels.extend_from_slice(&row[offset..]);
-                    panels.resize(panels.len() + N - width, 0.);
+        let mut panels = vec![0.; k * padded];
+        // Revisit at most 32 input rows at a time. A full-depth column
+        // walk otherwise causes repeated TLB misses for the 2048-wide FFN.
+        for (tile, rows) in weights.chunks(32 * n).enumerate() {
+            let row0 = tile * 32;
+            for (index, panel) in panels.chunks_exact_mut(k * N).enumerate() {
+                let col = index * N;
+                for (row, dst) in rows
+                    .chunks_exact(n)
+                    .zip(panel[row0 * N..].chunks_exact_mut(N))
+                {
+                    if col + N <= n {
+                        dst.copy_from_slice(&row[col..col + N]);
+                    } else {
+                        dst[..n - col].copy_from_slice(&row[col..]);
+                    }
                 }
             }
         }

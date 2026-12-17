@@ -29,7 +29,7 @@ pub struct Model {
     embedding: Vec<f32>,
 }
 struct Reader {
-    file: File,
+    file: std::sync::Mutex<File>,
     header: Metadata,
     start: u64,
     packed: bool,
@@ -77,7 +77,7 @@ impl Reader {
         );
 
         Ok(Self {
-            file,
+            file: std::sync::Mutex::new(file),
             header,
             start,
             packed,
@@ -100,7 +100,12 @@ impl Reader {
         Ok((tensor.dtype, lo, hi - lo))
     }
     fn read(&self, lo: usize, out: &mut [u8]) -> Result<()> {
-        let mut file = &self.file;
+        // Keep each seek and its read atomic while other workers pack
+        // validated blocks. All reads refer to the same open checkpoint.
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow::anyhow!("checkpoint lock poisoned"))?;
         file.seek(SeekFrom::Start(self.start + lo as u64))?;
         file.read_exact(out)?;
         Ok(())
@@ -123,20 +128,30 @@ impl Reader {
         Ok((raw, dtype))
     }
 
+    fn read_f32(&self, key: &str, lo: usize, len: usize, out: &mut Vec<f32>) -> Result<()> {
+        // Keep the full worker buffer initialized between projections.
+        if out.len() < len / 4 {
+            out.resize(len / 4, 0.);
+        }
+        let out = &mut out[..len / 4];
+        self.read(lo, bytemuck::cast_slice_mut(out))?;
+        #[cfg(target_endian = "big")]
+        for v in out.iter_mut() {
+            *v = f32::from_bits(v.to_bits().swap_bytes());
+        }
+        ensure!(
+            out.iter().fold(true, |ok, v| ok & v.is_finite()),
+            "nonfinite {key}"
+        );
+        Ok(())
+    }
+
     // Decode one tensor at a time, directly into aligned storage on LE hosts.
     fn values(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let (dtype, lo, len) = self.tensor(key, shape)?;
         if dtype == Dtype::F32 {
-            let mut out = vec![0.0f32; len / 4];
-            self.read(lo, bytemuck::cast_slice_mut(&mut out))?;
-            #[cfg(target_endian = "big")]
-            for v in &mut out {
-                *v = f32::from_bits(v.to_bits().swap_bytes());
-            }
-            ensure!(
-                out.iter().fold(true, |ok, v| ok & v.is_finite()),
-                "nonfinite {key}"
-            );
+            let mut out = Vec::new();
+            self.read_f32(key, lo, len, &mut out)?;
             return Ok(out);
         }
         let (bytes, _) = self.raw(key, shape)?;
