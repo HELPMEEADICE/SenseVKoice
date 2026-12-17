@@ -1,4 +1,4 @@
-name: Rust and WGSL
+name: Rust and SPIR-V
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -17,6 +17,14 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets
-      - name: Parse and validate WGSL without a GPU
-        run: cargo test --locked -p sensevkoice-model --lib shader_tests
-      - run: cargo test --locked --workspace -- --skip shader_tests
+      - run: cargo test --locked --workspace
+      - name: Validate embedded modules and rebuild GLSL
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools spirv-tools
+          for module in crates/sensevkoice-model/src/vulkan/spv/*.spv; do
+            spirv-val --target-env vulkan1.3 "$module"
+          done
+          python3 crates/sensevkoice-model/src/vulkan/build.py
+          cargo check --locked -p sensevkoice-model

@@ -1,6 +1,6 @@
 # SenseVKoice
 
-VK 代表 Vulkan。项目通过 Rust、Burn 和 WGPU 在本地运行 SenseVoice Small，提供 Vulkan FP32、混合 FP16 和 Flex CPU FP32。推理不需要 Python、PyTorch、ONNX Runtime、CUDA Toolkit 或 HTTP 服务。
+VK 代表 Vulkan。SenseVKoice 使用原生 Rust 在本地运行 SenseVoice Small。CPU 使用 FP32 并在运行时选择 SIMD 指令。GPU 使用 Vulkan 和内嵌的 SPIR-V，支持 FP32、混合 FP16 和可选的 Intel 混合 INT8。CPU 推理无需 Vulkan 驱动。
 
 ## 首次使用
 
@@ -49,15 +49,16 @@ Rust 中用 `let mut stream = recognizer.stream(800)?;` 创建会话，按任意
 
 ## Vulkan 加速
 
-默认启用共享 Burn 设备的 WGSL 编码器。识别 JSON 中的 encoder 字段显示 wgsl 或 burn。可在模型转换后运行 `python tools/pack/pack.py models/sensevoice-small` 生成可选的混合精度权重，加快 FP16 加载。建议保留原始 FP32 文件供 CPU 回退。修改模型后应删除旧的混合精度文件并重新生成。
+识别 JSON 中的 `encoder` 字段显示 `spirv`（Vulkan）或 `native`（CPU）。
 
-在 PowerShell 中设置 `$env:SVK_BURN_ONLY='1'` 可在新建识别器时恢复通用 Burn 路径。用 `Remove-Item Env:SVK_BURN_ONLY` 恢复默认。详见[最新性能和精度实测](docs/performance/ROUND3.md)。
+
+普通构建无需安装着色器编译器。修改 GLSL 后，请按[架构与开发说明](docs/ARCHITECTURE.md)重新生成并验证 SPIR-V。
 
 普通转写的 JSON 中，`resident: true` 表示编码器至 CTC 归约的中间结果留在 GPU，每段只读回最终帧 ID。`subgroup_fp16: true` 表示使用 Intel 子组半精度投影。若需要降低累加误差，在构建识别器前设置 `$env:SVK_WIDE_ACCUM='1'`，仍保留半精度权重和设备端 CTC。用 `Remove-Item Env:SVK_WIDE_ACCUM` 恢复默认。
 
 ## 集成和验收
 
-[Rust 示例](crates/sensevkoice/examples/recognize.rs) 支持模型复用。单声道 f32 和 i16 分别调用 transcribe_pcm 和 transcribe_i16。MinGW 宿主程序必须在最终链接时应用 [build.rs](build.rs) 中的参数。可选 C 和 Python 用法见 [英文文档](README.md)。
+[Rust 示例](crates/sensevkoice/examples/recognize.rs) 支持模型复用。单声道 f32 和 i16 分别调用 transcribe_pcm 和 transcribe_i16。可选 C 和 Python 用法见 [英文文档](README.md)。
 
 - [架构与接口](docs/ARCHITECTURE.md)
 - [开发进度及限制](docs/PROGRESS.md)
