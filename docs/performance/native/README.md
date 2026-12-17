@@ -33,3 +33,9 @@ Use this command to replay the six archived modes without building the original 
 ```powershell
 python tools/bench/native_replay.py target/release/sensevkoice.exe scratch/replay-current --reference docs/performance/native/original-recognition.jsonl --cases cpu-4 NVIDIA-fp16 NVIDIA-fp32 Intel-fp16 Intel-int8 Intel-fp32
 ```
+
+## Baseline GPU timings
+
+[25 GPU measurements](original-gpu.csv) cover 1, 5, 10, 30 and 60 seconds. Each row uses a fresh process, an initial transcribe, five warmups and 30 test calls. Durations, run counts, CLI-reported precision, backend stability and token stability were checked. Timings use nearest-rank percentiles, mean RTF includes preprocessing and decoding, and working-set peaks are sampled in MiB. Original NVIDIA has no exposed INT8 mode. The 60-second fixture goes through the CLI's two default 30-second segments.
+
+The 5- and 60-second results are from the first pass. Some measurements for other durations overlapped other tasks on the same GPU, so the entire 1/10/30-second subset was repeated with exclusive GPU use. [First pass](original-gpu-overlap.csv) and [intermediate repeat](original-gpu-repeat.csv) are kept separately. The host also ran builds or CPU recognition during some GPU tests. Laptop power sharing, driver cache state and background load can affect first-use times and tail latency. Recheck close results in alternating pairs.
