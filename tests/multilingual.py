@@ -9,7 +9,10 @@ import soundfile as sf
 parser = argparse.ArgumentParser()
 parser.add_argument('--device',required=True)
 parser.add_argument('--intel-int8',action='store_true')
+parser.add_argument('--verify', action='store_true',
+                    help='fail on GPU fallback or recognition differences from CPU')
 args = parser.parse_args()
+failures = []
 samples = {
     'zh': '0e64de19e4ff9a02e682955c9112f32d2317cfdbb5bc2f3504664044c993f195',
     'en': 'f10378336a4e584f3f63799e62f99d5add3c2a401b51d3abe7d3a3a82f255ada',
@@ -37,3 +40,12 @@ for lang,sha in samples.items():
             raise RuntimeError(gpu)
         print(json.dumps(dict(clip=lang,mode=mode,detected=gpu['language'],cpu=cpu['text'],gpu=gpu['text'],
                               matched=cpu['tokens']==gpu['tokens']),ensure_ascii=False),flush=True)
+        if args.verify:
+            fields = ('tokens', 'text', 'language', 'emotion', 'events')
+            changed = [key for key in fields if cpu[key] != gpu[key]]
+            if gpu.get('fallback_reason'):
+                changed.append('fallback')
+            if changed:
+                failures.append(f'{lang}/{mode}: {", ".join(changed)}')
+if failures:
+    raise SystemExit('\n'.join(failures))

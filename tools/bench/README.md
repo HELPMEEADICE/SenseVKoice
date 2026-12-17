@@ -26,3 +26,13 @@ python tools/bench/paired.py scratch/before.exe scratch/after.exe scratch/nv5.js
 ```
 
 Each pair runs both executables in alternating order. The summary shows the median of each build's per-process percentiles and the median percentage reduction across pairs. Positive reductions mean lower latency. The JSONL retains startup costs and the full CLI reports. With `--verify`, each process must use the same device and match the first baseline's audio duration, tokens, text, language, emotion and events. The script also rejects reported fallback and token changes during measured iterations.
+
+## Sustained 5-second NVIDIA check
+
+```sh
+python tools/bench/paired.py scratch/before.exe target/release/sensevkoice.exe scratch/sustained.jsonl --pairs 3 --warmup 10 --iterations 200 --verify
+python tools/bench/check_nv5.py scratch/sustained.jsonl
+python -X utf8 tests/multilingual.py --device NVIDIA --verify
+```
+
+The check requires a complete alternating run with matching recognition and a nearest-rank end-to-end P95 strictly below 20 ms in **every** candidate process. Pooled percentiles are descriptive. Pass matching `--pairs` and `--iterations` to both scripts if changing the run length. Loading, first inference and warmup are excluded. The multilingual check compares the release CLI's GPU outputs against CPU on five examples in two language modes. Agreement does not establish corpus error rates.
