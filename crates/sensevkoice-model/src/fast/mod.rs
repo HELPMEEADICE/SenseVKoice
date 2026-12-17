@@ -701,3 +701,6 @@ fn nvidia_attention_matches_generic() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod shader_tests;
