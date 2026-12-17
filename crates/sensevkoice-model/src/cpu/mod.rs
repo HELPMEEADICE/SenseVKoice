@@ -182,10 +182,7 @@ impl Encoder {
             }
             b.norm2.apply(state, &mut norm[..n]);
             let intermediate = &mut intermediate[..t * 2048];
-            b.up.apply(&norm[..n], intermediate, packed);
-            for v in intermediate.iter_mut() {
-                *v = v.max(0.);
-            }
+            b.up.apply_with::<true>(&norm[..n], intermediate, packed);
             b.down.apply(intermediate, context, packed);
             for j in 0..n {
                 state[j] += context[j];
@@ -201,8 +198,8 @@ impl Encoder {
         }
         if logits || trace.is_some() {
             let mut data = vec![0.; t * 25055];
-            let mut tmp = Vec::new();
-            self.ctc.apply(h, &mut data, &mut tmp);
+
+            self.ctc.apply(h, &mut data, packed);
             ensure!(data.iter().all(|v| v.is_finite()), "nonfinite logits");
             if let Some(f) = trace {
                 f("logits", &data)?;

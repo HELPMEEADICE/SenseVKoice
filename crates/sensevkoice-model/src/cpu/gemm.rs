@@ -3,6 +3,7 @@
 use rayon::prelude::*;
 
 const N: usize = 16;
+const SLAB: usize = 2048;
 
 pub(super) struct Projection {
     k: usize,
@@ -17,17 +18,17 @@ impl Projection {
         assert_eq!(weights.len(), n * k);
         let padded = n.next_multiple_of(N);
         bias.resize(padded, 0.);
-        let mut panels = vec![0.; k * padded];
-        // Read several adjacent columns before jumping to the next input
-        // row, avoiding one cache miss per scalar or a second model copy.
-        for (i, rows) in weights.chunks(n * 32).enumerate() {
-            for (j, panel) in panels.chunks_exact_mut(k * N).enumerate() {
-                let width = (n - j * N).min(N);
-                for (row, dst) in rows
-                    .chunks_exact(n)
-                    .zip(panel[i * 32 * N..].as_chunks_mut::<N>().0)
-                {
-                    dst[..width].copy_from_slice(&row[j * N..j * N + width]);
+        let mut panels = Vec::with_capacity(k * padded);
+        for offset in (0..padded).step_by(N) {
+            let width = (n - offset).min(N);
+            if width == N {
+                for row in weights.chunks_exact(n) {
+                    panels.extend_from_slice(&row[offset..offset + N]);
+                }
+            } else {
+                for row in weights.chunks_exact(n) {
+                    panels.extend_from_slice(&row[offset..]);
+                    panels.resize(panels.len() + N - width, 0.);
                 }
             }
         }
@@ -35,22 +36,54 @@ impl Projection {
     }
 
     pub(super) fn apply(&self, x: &[f32], y: &mut [f32], scratch: &mut Vec<f32>) {
-        let m = x.len() / self.k;
-        assert_eq!(y.len(), m * self.n);
-        let size = m * self.bias.len();
+        self.apply_with::<false>(x, y, scratch)
+    }
+    pub(super) fn apply_with<const RELU: bool>(
+        &self,
+        x: &[f32],
+        y: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
+        let count = x.len() / self.k;
+        assert_eq!(y.len(), count * self.n);
+        for start in (0..self.bias.len()).step_by(SLAB) {
+            let packed = self.slab(x, start, scratch);
+            y.par_chunks_mut(self.n).enumerate().for_each(|(row, dst)| {
+                let end = (start + SLAB).min(self.n);
+                let (full, tail) = dst[start..end].as_chunks_mut::<N>();
+                for (j, cols) in full.iter_mut().enumerate() {
+                    let offset = (j * count + row) * N;
+                    let src = &packed[offset..offset + N];
+                    if RELU {
+                        for i in 0..N {
+                            cols[i] = src[i].max(0.);
+                        }
+                    } else {
+                        cols.copy_from_slice(src);
+                    }
+                }
+                if !tail.is_empty() {
+                    let offset = (full.len() * count + row) * N;
+                    for (i, d) in tail.iter_mut().enumerate() {
+                        let v = packed[offset + i];
+                        *d = if RELU { v.max(0.) } else { v };
+                    }
+                }
+            });
+        }
+    }
+    // The vocabulary projection is wider than the encoder FFN. Partition
+    // it to reuse the same scratch even when requesting full logits.
+    fn slab<'a>(&self, x: &[f32], start: usize, scratch: &'a mut Vec<f32>) -> &'a [f32] {
+        let count = x.len() / self.k;
+        let size = count * (self.bias.len() - start).min(SLAB);
         if scratch.len() < size {
             scratch.resize(size, 0.);
         }
-        let scratch = &mut scratch[..size];
-        self.multiply(x, 0, scratch);
-        y.par_chunks_mut(self.n).enumerate().for_each(|(row, dst)| {
-            for (j, cols) in dst.chunks_mut(N).enumerate() {
-                let offset = (j * m + row) * N;
-                cols.copy_from_slice(&scratch[offset..offset + cols.len()]);
-            }
-        });
+        let packed = &mut scratch[..size];
+        self.multiply(x, start, packed);
+        packed
     }
-
     fn multiply(&self, x: &[f32], start: usize, output: &mut [f32]) {
         let m = x.len() / self.k;
         assert_eq!(m * self.k, x.len());
@@ -204,11 +237,9 @@ impl Projection {
     pub(super) fn ids(&self, x: &[f32], scratch: &mut Vec<f32>) -> anyhow::Result<Vec<usize>> {
         let m = x.len() / self.k;
         let mut best = vec![(f32::NEG_INFINITY, 0); m];
-        const SLAB: usize = 2048;
+
         for start in (0..self.bias.len()).step_by(SLAB) {
-            let width = (self.bias.len() - start).min(SLAB);
-            scratch.resize(m * width, 0.);
-            self.multiply(x, start, scratch);
+            let scratch = self.slab(x, start, scratch);
             best.par_iter_mut()
                 .enumerate()
                 .try_for_each(|(r, top)| -> anyhow::Result<()> {
@@ -392,5 +423,24 @@ mod tests {
                 assert!(row.iter().all(|&v| (v - expected).abs() < 1e-4));
             }
         }
+    }
+
+    #[test]
+    fn ctc_ignores_padding_preserves_first_tie_and_rejects_nan() {
+        let n = 25055;
+        let mut bias = vec![-2.; n];
+        bias[7] = -1.;
+        bias[SLAB + 1] = -1.;
+        let mut weights = vec![0.; n];
+        weights[n - 1] = 3.;
+        let proj = Projection::pack(1, &weights, bias);
+        let mut scratch = Vec::new();
+        assert_eq!(proj.ids(&[0., 1.], &mut scratch).unwrap(), [7, n - 1]);
+        let mut out = vec![0.; n * 2];
+        proj.apply(&[0., 1.], &mut out, &mut scratch);
+        assert_eq!(out[n - 1], -2.);
+        assert_eq!(out[2 * n - 1], 1.);
+        assert_eq!(scratch.len(), SLAB * 2);
+        assert!(proj.ids(&[f32::NAN], &mut scratch).is_err());
     }
 }
