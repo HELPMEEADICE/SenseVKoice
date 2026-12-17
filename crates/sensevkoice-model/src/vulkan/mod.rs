@@ -52,7 +52,8 @@ struct Plan {
 struct State {
     rt: Runtime,
     resident: usize,
-    plan: Option<Plan>,
+    plans: Vec<Plan>,
+    active: usize,
 }
 pub(super) struct Encoder {
     state: Mutex<State>,
@@ -229,7 +230,8 @@ impl Encoder {
             state: Mutex::new(State {
                 rt,
                 resident,
-                plan: None,
+                plans: Vec::new(),
+                active: 0,
             }),
             layers,
             after,
@@ -253,8 +255,9 @@ impl Encoder {
         trace: bool,
         logits: bool,
         profile: bool,
+        (slot, resident): (usize, usize),
     ) -> Result<Plan> {
-        rt.begin(profile)?;
+        rt.begin_slot(profile, slot, resident)?;
         let h = self.ctc.h;
         let row = t as u64 * 512 * 4;
         let input = rt.alloc(t as u64 * 560 * 4, true)?;
@@ -417,18 +420,45 @@ impl Encoder {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("Vulkan state poisoned"))?;
-        let State { rt, resident, plan } = &mut *state;
+        let State {
+            rt,
+            resident,
+            plans,
+            active,
+        } = &mut *state;
         let t = t as u32;
         let cache = !logits && trace.is_none();
-        if !cache || rt.profile || plan.as_ref().is_none_or(|p| p.t != t) {
-            *plan = None;
-            rt.truncate(*resident);
-            *plan = Some(self.record(rt, t, trace.is_some(), logits, false)?);
+        // A plan owns its command buffer and descriptor sets, but shares all
+        // intermediate storage with the largest recording. Execution is fenced
+        // and serialized. Diagnostics require extra allocations and run alone.
+        if !cache || rt.profile || plans.first().is_some_and(|p| t > p.t) {
+            plans.clear();
         }
-        let p = plan.as_mut().context("missing Vulkan plan")?;
-        if !cache {
-            p.t = 0;
+        if let Some(slot) = plans.iter().position(|p| p.t == t) {
+            *active = slot;
+            rt.select(slot);
+        } else {
+            if plans.len() == runtime::PLAN_COUNT {
+                plans.clear();
+            }
+            if plans.is_empty() {
+                rt.truncate(*resident);
+            }
+            *active = plans.len();
+            let mut p =
+                match self.record(rt, t, trace.is_some(), logits, false, (*active, *resident)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        plans.clear();
+                        return Err(e);
+                    }
+                };
+            if !cache {
+                p.t = 0;
+            }
+            plans.push(p);
         }
+        let p = &plans[*active];
         rt.write(p.input, 0, bytemuck::cast_slice(input))?;
         rt.submit()?;
         if let Some(f) = trace.as_mut() {
@@ -466,20 +496,28 @@ impl Encoder {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("Vulkan state poisoned"))?;
-        let State { rt, resident, plan } = &mut *state;
-        if rt.profile && plan.is_some() {
+        let State {
+            rt,
+            resident,
+            plans,
+            active,
+        } = &mut *state;
+        if rt.profile && !plans.is_empty() {
             rt.submit()?;
             return rt.timings();
         }
-        let old = plan
-            .take()
+        let old = plans
+            .get(*active)
             .filter(|p| p.t > 0)
             .context("run predict before profiling")?;
         let input = rt.read(old.input, old.input.size as usize)?;
+        let t = old.t;
+        plans.clear();
+        *active = 0;
         rt.truncate(*resident);
-        let p = self.record(rt, old.t, false, false, true)?;
+        let p = self.record(rt, t, false, false, true, (0, *resident))?;
         rt.write(p.input, 0, &input)?;
-        *plan = Some(p);
+        plans.push(p);
         rt.submit()?;
         rt.timings()
     }
