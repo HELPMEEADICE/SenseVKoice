@@ -15,12 +15,10 @@ fn main() -> Result<()> {
             let gpu = open(&Device::Vulkan(a.index), requested)?;
             let init_ms = start.elapsed().as_secs_f64() * 1000.;
             let dtype = gpu.precision;
-            let measure = || vulkan_gemm(gpu.clone(), 88, 512, 2048, 1);
-            let first = measure()?;
-            for _ in 0..5 {
-                measure()?;
-            }
-            let mut samples = (0..30).map(|_| measure()).collect::<Result<Vec<_>>>()?;
+            let mut times = vulkan_gemm(gpu, 88, 512, 2048, 36)?;
+            let first = times[0];
+            // First use and five warmups share the measured recording.
+            let samples = &mut times[6..];
             samples.sort_by(f64::total_cmp);
 
             println!(

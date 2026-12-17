@@ -8,8 +8,4 @@ license.workspace = true
 anyhow.workspace = true
 sensevkoice-core.workspace = true
 serde.workspace = true
-
 ash.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

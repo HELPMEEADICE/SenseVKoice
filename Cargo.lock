@@ -577,7 +577,6 @@ dependencies = [
  "ash",
  "sensevkoice-core",
  "serde",
- "serde_json",
 ]
 
 [[package]]

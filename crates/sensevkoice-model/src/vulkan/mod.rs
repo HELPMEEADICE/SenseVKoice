@@ -687,12 +687,20 @@ impl Linear {
     }
 }
 /// Time a resident all-ones projection, verifying every output after timing.
-pub fn vulkan_gemm(gpu: Arc<Gpu>, m: usize, k: usize, n: usize, iterations: usize) -> Result<f64> {
+pub fn vulkan_gemm(
+    gpu: Arc<Gpu>,
+    m: usize,
+    k: usize,
+    n: usize,
+    iterations: usize,
+) -> Result<Vec<f64>> {
     ensure!(
         (1..=2048).contains(&m)
-            && matches!(k, 512 | 560 | 2048)
-            && matches!(n, 512 | 1536 | 2048 | 25056)
-            && iterations > 0,
+            && matches!(
+                (k, n),
+                (560, 1536) | (512, 512 | 1536 | 2048 | 25056) | (2048, 512)
+            )
+            && (1..=100000).contains(&iterations),
         "unsupported projection"
     );
     let h = gpu.precision == Precision::Fp16;
@@ -732,11 +740,12 @@ pub fn vulkan_gemm(gpu: Arc<Gpu>, m: usize, k: usize, n: usize, iterations: usiz
         None,
     )?;
     rt.finish()?;
-    let start = std::time::Instant::now();
+    let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
+        let start = std::time::Instant::now();
         rt.submit()?;
+        samples.push(start.elapsed().as_secs_f64() * 1000.);
     }
-    let ms = start.elapsed().as_secs_f64() * 1000. / iterations as f64;
     let host = rt.alloc(y.size, true)?;
     rt.begin(false)?;
     rt.copy(y, host, 0, y.size);
@@ -746,7 +755,7 @@ pub fn vulkan_gemm(gpu: Arc<Gpu>, m: usize, k: usize, n: usize, iterations: usiz
         read_float(&rt, host, h)?.iter().all(|&v| v == k as f32),
         "incorrect projection"
     );
-    Ok(ms)
+    Ok(samples)
 }
 
 #[cfg(test)]

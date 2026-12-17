@@ -11,7 +11,6 @@ bytemuck = "1"
 half = { version = "2", default-features = false, features = ["std"] }
 safetensors = "0.8"
 serde_json.workspace = true
-
 rayon = "1"
 ash.workspace = true
 sensevkoice-backend = { path = "../sensevkoice-backend" }
