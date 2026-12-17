@@ -382,6 +382,7 @@ impl Runtime {
     }
     pub fn copy(&self, src: Buf, dst: Buf, offset: u64, size: u64) {
         assert!(size <= src.size && offset + size <= dst.size);
+        self.barrier();
         // SAFETY: distinct buffers with valid transfer usage and bounds.
         unsafe {
             self.gpu.device.cmd_copy_buffer(
@@ -565,7 +566,21 @@ impl Runtime {
             }
         }
         self.labels.push(label);
-        self.barrier();
+        // SAFETY: only shader accesses occur between normal dispatches.
+        // Copies, fills and command buffer boundaries use the broader barrier.
+        unsafe {
+            d.cmd_pipeline_barrier(
+                self.cmd,
+                Stage::COMPUTE_SHADER,
+                Stage::COMPUTE_SHADER,
+                Default::default(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(Access::SHADER_WRITE)
+                    .dst_access_mask(Access::SHADER_READ | Access::SHADER_WRITE)],
+                &[],
+                &[],
+            );
+        }
         Ok(())
     }
 }
