@@ -321,14 +321,36 @@ impl Encoder {
                 [t.div_ceil(16), t.div_ceil(16), 4],
                 &[qkv, scores],
             )?;
-            rt.dispatch(
-                "softmax_av",
-                if warp { spv!("warp", h) } else { spv!("av", h) },
-                [0; 3],
-                params,
-                [4, t, 1],
-                &[qkv, scores, att],
-            )?;
+            if rt.gpu.properties.vendor_id == 0x8086
+                && rt.gpu.subgroup >= 8
+                && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2
+            {
+                rt.dispatch(
+                    "softmax",
+                    spv!("softmax"),
+                    [0; 3],
+                    params,
+                    [4 * t, 1, 1],
+                    &[scores],
+                )?;
+                rt.dispatch(
+                    "av",
+                    spv!("intel_av", h),
+                    [0; 3],
+                    params,
+                    [8, t.div_ceil(8), 1],
+                    &[qkv, scores, att],
+                )?;
+            } else {
+                rt.dispatch(
+                    "softmax_av",
+                    if warp { spv!("warp", h) } else { spv!("av", h) },
+                    [0; 3],
+                    params,
+                    [4, t, 1],
+                    &[qkv, scores, att],
+                )?;
+            }
             linear.run(rt, "output", att, &b.out, context, None)?;
             capture(rt, format!("attention{i}"), context, h)?;
             rt.dispatch(
@@ -494,7 +516,10 @@ impl Linear {
         residual: Option<Buf>,
     ) -> Result<()> {
         let t = self.t;
-        let sg = self.subgroup && p.h && p.n.is_multiple_of(64);
+        let narrow_sg = self.subgroup && p.h && p.n.is_multiple_of(64);
+        let sg = rt.gpu.properties.vendor_id == 0x8086
+            && rt.gpu.subgroup >= 8
+            && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2;
         let mode = if p.n == 2048 {
             1
         } else if residual.is_some() && !sg {
@@ -527,7 +552,11 @@ impl Linear {
         } else if sg {
             rt.dispatch(
                 label,
-                spv!("intel"),
+                if narrow_sg {
+                    spv!("intel")
+                } else {
+                    spv!("wide", p.h)
+                },
                 spec,
                 params,
                 [groups, t.div_ceil(8), 1],
