@@ -627,7 +627,7 @@ impl Linear {
             rt.dispatch(
                 "quantize",
                 spv!("quant"),
-                [0; 3],
+                [p.k / 4, 0, 0],
                 [t, p.k / 4, 0],
                 [t, 1, 1],
                 &[x, words, rows],
@@ -645,7 +645,13 @@ impl Linear {
             rt.dispatch(
                 label,
                 if narrow_sg && rt.gpu.subgroup_f16 {
-                    spv!("direct")
+                    // Short projections have too few workgroups to hide
+                    // the register cost of the paired 128-bit loads.
+                    if t <= 96 {
+                        spv!("compact")
+                    } else {
+                        spv!("direct")
+                    }
                 } else if narrow_sg {
                     spv!("intel")
                 } else {

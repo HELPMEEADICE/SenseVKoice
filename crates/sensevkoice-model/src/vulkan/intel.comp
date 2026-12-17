@@ -17,7 +17,10 @@ RO(0,uint,a); RO(1,uvec4,b); RO(4,float,rows); RO(5,vec4,cols);
 #define A ivec4
 #else
 #ifdef DIRECT
-RO(0,uvec4,a); RW(4,vec4,residual);
+RW(4,vec4,residual);
+#endif
+#ifdef PAIRED
+RO(0,uvec4,a);
 #else
 RO(0,V,a);
 #endif
@@ -37,7 +40,7 @@ void main(){
     A acc[ROWS], other[ROWS];
     unroll_for(uint j=0;j<ROWS;j++){acc[j]=A(0);other[j]=A(0);}
     for(uint h=0;h<K;h+=4){
-#ifdef DIRECT
+#ifdef PAIRED
         // K counts four-half vectors. Every supported K is a multiple
         // of four, so both 128-bit loads stay within this row.
         uvec4 a0=a[(pos+h)/2], a1=a[(pos+h)/2+1];
@@ -61,12 +64,14 @@ void main(){
                 }
             }
 #else
-#ifdef DIRECT
+#ifdef PAIRED
             uvec4 pair=u<2?a0:a1;
             uvec2 bits=(u%2==0)?pair.xy:pair.zw;
             V src=V(unpackHalf2x16(bits.x),unpackHalf2x16(bits.y));
 #else
             V src=a[pos+h+u];
+#endif
+#ifndef DIRECT
             uvec2 z=uvec2(packHalf2x16(vec2(src.xy)),packHalf2x16(vec2(src.zw)));
 #endif
             V vals[ROWS];

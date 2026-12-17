@@ -4,17 +4,19 @@
 #include "common.glsl"
 RO(0,V,x); RW(1,uint,words); RW(2,float,scales);
 layout(local_size_x=8) in;
+// Dynamic projection inputs are 512 or 2048 half values wide.
+layout(constant_id=0) const uint K=128;
 void main(){
     uint base=g.x*width;
     vec4 peak=vec4(0);
-    for(uint j=lane;j<width;j+=8){
+    unroll_for(uint j=lane;j<K;j+=8){
         vec4 v=abs(vec4(x[base+j]));
         peak=any(isnan(v))?vec4(uintBitsToFloat(0x7f800000)):max(peak,v);
     }
     float a=subgroupMax(max(max(peak.x,peak.y),max(peak.z,peak.w)));
     float scale=max(a,1e-12)/127.;
     if(lane==0) scales[g.x]=isinf(a)?uintBitsToFloat(0x7fc00000):scale;
-    for(uint j=lane;j<width;j+=8){
+    unroll_for(uint j=lane;j<K;j+=8){
         uvec4 q=uvec4(ivec4(roundEven(clamp(vec4(x[base+j])/scale,-127.,127.))))&255u;
         words[base+j]=q.x|(q.y<<8)|(q.z<<16)|(q.w<<24);
     }
