@@ -38,6 +38,13 @@ shader tools.
   The FP16 expansion projection interleaves two sums. FFN layer 49 always
   uses FP32. INT8 projection weights use per-column scales and 64-channel
   panels except at the padded CTC width. Activation scales are per frame.
+* The general FP32 modules target Vulkan 1.1. Intel subgroup projections
+  require negotiated Vulkan 1.2 and at least eight lanes supporting ballot,
+  shuffle and arithmetic operations. INT8 additionally requires Vulkan 1.3
+  signed dot support and a minimum subgroup width of eight. Intel FP16
+  uses eight-lane normalization for 512-column encoder rows. NVIDIA FP16
+  uses 32 lanes on warp-sized subgroups. Keep the reduction tree stable,
+  since rounding changes can alter subsequent INT8 scales.
 * A 64 MiB coherent staging buffer feeds device-local weights. The staging
   allocation retires after the upload fence. Each inference uses one compute
   queue submission and one completion fence. The graph uses pipeline barriers
@@ -64,7 +71,15 @@ $env:VK_LAYER_VALIDATE_SYNC = "1"
 $env:SVK_TEST_GPU = "0"
 $env:SVK_TEST_MODEL_DIR = (Resolve-Path models/sensevoice-small).Path
 $env:SVK_TEST_CMVN = (Resolve-Path scratch/audio/cmvn.f32).Path
-cargo test --release -p sensevkoice-model vulkan:: -- --ignored --nocapture --test-threads=1
+cargo test --release -p sensevkoice-model vulkan:: -- --ignored --nocapture --test-threads=1 --skip intel_signed_projection
+```
+
+An additional model-independent test selects an Intel device by name and
+compares all outputs against a scalar signed projection. Run it on Intel
+hardware supporting the INT8 path.
+
+```powershell
+cargo test --release -p sensevkoice-model intel_signed_projection -- --ignored --nocapture
 ```
 
 Inspect the layer output even when Rust assertions pass. The hardware tests
