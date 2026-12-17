@@ -355,6 +355,74 @@ mod tests {
         }
     }
     #[test]
+    fn checkpoint_integrity() -> Result<()> {
+        // Build a minimal, valid index with the production parameter count.
+        // No model weights or scripting environment are needed in CI.
+        let dir = std::env::temp_dir().join(format!(
+            "sensevkoice-reader-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for name in ["model.safetensors", "model.fp16.safetensors"] {
+                    let _ = std::fs::remove_file(self.0.join(name));
+                }
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _fixture = Fixture(dir.clone());
+        let full = dir.join("model.safetensors");
+        let half = dir.join("model.fp16.safetensors");
+        std::fs::write(&full, u64::MAX.to_le_bytes())?;
+        assert!(Reader::open(&dir, false).is_err());
+        let build = |packed: bool, layout: &str| -> Result<Vec<u8>> {
+            let width = if packed { 2 } else { 4 };
+            let dtype = if packed { "F16" } else { "F32" };
+            let mut meta = serde_json::json!({"__metadata__":{"layout":layout}});
+            for i in 0..917 {
+                meta[i.to_string()] = serde_json::json!({"shape":[1],"dtype":dtype,"data_offsets":[i*width,(i+1)*width]});
+            }
+            let header = serde_json::to_vec(&meta)?;
+            let mut data = (header.len() as u64).to_le_bytes().to_vec();
+            data.extend(header);
+            for i in 0..917 {
+                let v = if i == 916 { f32::INFINITY } else { i as f32 };
+                if packed {
+                    data.extend(half::f16::from_f32(v).to_le_bytes());
+                } else {
+                    data.extend(v.to_le_bytes());
+                }
+            }
+            Ok(data)
+        };
+        let full_data = build(false, "sensevkoice-v1")?;
+        std::fs::write(&full, &full_data[0..full_data.len() - 1])?;
+        assert!(Reader::open(&dir, false).is_err());
+        std::fs::write(&full, full_data)?;
+        let reader = Reader::open(&dir, true)?;
+        assert!(!reader.packed);
+        assert_eq!(reader.values("611", &[1])?, [611.]);
+        assert!(reader.values("0", &[2]).is_err());
+        assert!(reader.values("absent", &[1]).is_err());
+        assert!(reader.values("916", &[1]).is_err());
+        assert!(reader.raw("916", &[1]).is_err());
+        std::fs::write(&half, build(true, "wrong")?)?;
+        assert!(Reader::open(&dir, true).is_err());
+        std::fs::write(&half, build(true, "sensevkoice-v1-fp16")?)?;
+        let packed = Reader::open(&dir, true)?;
+        assert!(packed.packed);
+        assert_eq!(packed.values("615", &[1])?, [615.]);
+        assert!(packed.values("916", &[1]).is_err());
+        assert!(!Reader::open(&dir, false)?.packed);
+        Ok(())
+    }
+
+    #[test]
     fn missing_checkpoint() {
         assert!(Model::load_cpu(Path::new("missing_model_dir")).is_err());
     }
