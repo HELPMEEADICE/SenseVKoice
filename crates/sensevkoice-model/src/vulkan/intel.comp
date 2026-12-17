@@ -16,7 +16,12 @@ int sdot(uint a,uint b,spirv_literal int fmt);
 RO(0,uint,a); RO(1,uvec4,b); RO(4,float,rows); RO(5,vec4,cols);
 #define A ivec4
 #else
-RO(0,V,a); RO(1,V,b);
+#ifdef DIRECT
+RO(0,uvec4,a); RW(4,vec4,residual);
+#else
+RO(0,V,a);
+#endif
+RO(1,V,b);
 #ifdef WIDE
 #define A vec4
 #else
@@ -32,6 +37,11 @@ void main(){
     A acc[ROWS], other[ROWS];
     unroll_for(uint j=0;j<ROWS;j++){acc[j]=A(0);other[j]=A(0);}
     for(uint h=0;h<K;h+=4){
+#ifdef DIRECT
+        // K counts four-half vectors. Every supported K is a multiple
+        // of four, so both 128-bit loads stay within this row.
+        uvec4 a0=a[(pos+h)/2], a1=a[(pos+h)/2+1];
+#endif
         unroll_for(uint u=0;u<4;u++){
 #ifdef DOT
             uint z=a[pos+h+u];
@@ -51,10 +61,15 @@ void main(){
                 }
             }
 #else
+#ifdef DIRECT
+            uvec4 pair=u<2?a0:a1;
+            uvec2 bits=(u%2==0)?pair.xy:pair.zw;
+            V src=V(unpackHalf2x16(bits.x),unpackHalf2x16(bits.y));
+#else
             V src=a[pos+h+u];
-#ifndef DIRECT
             uvec2 z=uvec2(packHalf2x16(vec2(src.xy)),packHalf2x16(vec2(src.zw)));
 #endif
+            V vals[ROWS];
             unroll_for(int j=0;j<ROWS;j++){
 #ifdef DIRECT
                 V x=subgroupBroadcast(src,j);
@@ -62,8 +77,12 @@ void main(){
                 uvec2 v=subgroupBroadcast(z,j);
                 V x=V(unpackHalf2x16(v.x),unpackHalf2x16(v.y));
 #endif
-                unroll_for(uint p=0;p<4;p++){
-                    V w=b[(4*(h+u)+p)*N+col];
+                vals[j]=x;
+            }
+            unroll_for(uint p=0;p<4;p++){
+                V w=b[(4*(h+u)+p)*N+col];
+                unroll_for(int j=0;j<ROWS;j++){
+                    V x=vals[j];
                     if(mode==1 && u%2==1) other[j]=fma(V(x[p]),w,other[j]);
                     else acc[j]=fma(V(x[p]),w,acc[j]);
                 }
@@ -79,7 +98,12 @@ void main(){
 #else
         vec4 v=vec4(acc[j])+vec4(other[j])+vec4(bias[col]);
 #endif
-        y[(base+j)*N+col]=V(mode==1?max(v,vec4(0)):v);
+        uint idx=(base+j)*N+col;
+#ifdef DIRECT
+        // Preserve the half rounding of the unfused down projection.
+        if(mode==2) residual[idx]+=vec4(V(v));
+        else
+#endif
+        y[idx]=V(mode==1?max(v,vec4(0)):v);
     }
 }
-
