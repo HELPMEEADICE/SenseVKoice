@@ -18,7 +18,11 @@ fn wgsl_files() {
             continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap();
-        let body = std::fs::read_to_string(&path).unwrap();
+        let body = if name == "av_nv.wgsl" {
+            nvidia_av(256)
+        } else {
+            std::fs::read_to_string(&path).unwrap()
+        };
         match name {
             "pack.wgsl" => validate(name, &body),
             "quant.wgsl" => validate(name, &format!("enable f16; const K4=128u;\n{body}")),
