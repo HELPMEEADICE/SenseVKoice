@@ -229,7 +229,10 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
     assert!(reference.is_empty());
     assert_eq!(checked, 213);
     assert!(failed.is_empty(), "tensor cosine below 0.9999: {failed:?}");
-    for delta in [0, 1, 2, 3, 1, 0, 4, 0] {
+    // Exceed the recording cache on ordinary validation samples, then
+    // revisit the full shape to check eviction and deterministic replay.
+    let limit = runtime::PLAN_COUNT.min(x.frames - 1);
+    for delta in [0, 1, 2, 3, 1, 0].into_iter().chain(4..=limit).chain([0]) {
         let frames = x.frames - delta;
         let shortened = Features {
             frames,
