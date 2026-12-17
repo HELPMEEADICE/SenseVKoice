@@ -39,7 +39,26 @@ target/release/sensevkoice transcribe test.wav --backend cpu --threads 4 --no-it
 target/release/sensevkoice benchmark --input test.wav --warmup 5 --iterations 30 --all-devices --json
 ```
 
-Device indices follow WGPU enumeration. A unique case-insensitive name substring such as NVIDIA also works. Auto prefers a discrete GPU, then integrated, then CPU. Explicit GPU requests fail on startup errors unless --cpu-fallback is given. Unsupported FP16 falls back to FP32. Inspect the actual backend, device and precision in JSON. Use auto, zh, en, ja, ko or yue. Long files are segmented in memory. No streaming input or trained VAD is included.
+Device indices follow WGPU enumeration. A unique case-insensitive name substring such as NVIDIA also works. Auto prefers a discrete GPU, then integrated, then CPU. Explicit GPU requests fail on startup errors unless --cpu-fallback is given. Unsupported FP16 falls back to FP32. Inspect the actual backend, device and precision in JSON. Use auto, zh, en, ja, ko or yue. Long files are segmented in memory.
+
+## Streaming
+
+`stream` reads raw 16 kHz mono signed little-endian PCM16 from stdin. Use FFmpeg to simulate live input in Windows cmd.exe (use a binary-safe pipe) or a POSIX shell.
+
+```sh
+ffmpeg -loglevel error -re -i models/sensevoice-small/zh.wav -ar 16000 -ac 1 -f s16le - | target/release/sensevkoice stream --json
+```
+
+Each JSON line replaces the previous text for that segment. Append only final results to a permanent transcript. Close stdin to commit the tail. Omit `--json` for labeled lines or add `--interval-ms 0` for finals only.
+
+```json
+{"segment":0,"is_final":false,"text":"开放时间早上9点。"}
+{"segment":0,"is_final":true,"text":"开放时间早上9点至下午5点。"}
+```
+
+The offline model reprocesses the current segment every 800 ms of audio by default. Larger intervals reduce compute. A simple energy gate starts after 60 ms above about −50 dBFS and commits after 600 ms of quiet, at 10 seconds or at EOF. Quiet voices can be missed and forced cuts can split words.
+
+In Rust, create `let mut stream = recognizer.stream(800)?;`, call `stream.push(&samples)?` for each normalized mono 16 kHz f32 chunk, then `stream.finish()?`. Both return a vector of events. Inference is synchronous, so run it outside real-time audio callbacks.
 
 ## Rust
 

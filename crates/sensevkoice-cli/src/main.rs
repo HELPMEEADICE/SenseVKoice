@@ -2,6 +2,7 @@ use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sensevkoice::*;
 use serde_json::{Value, json};
+use std::io::{self, Read, Write};
 use std::{path::PathBuf, time::Instant};
 
 #[derive(Parser)]
@@ -22,6 +23,14 @@ struct Cli {
 enum Command {
     Devices,
     Info,
+    /// Read raw 16 kHz mono signed PCM16 LE from stdin until EOF.
+    Stream {
+        /// Partial update interval in audio milliseconds (0 for finals only).
+        #[arg(long, default_value_t = 800)]
+        interval_ms: usize,
+        #[command(flatten)]
+        options: Options,
+    },
     Transcribe {
         input: PathBuf,
         #[command(flatten)]
@@ -181,11 +190,59 @@ fn benchmark(c: RecognizerConfig, input: &PathBuf, warmup: usize, n: usize) -> R
         "memory_pool": r.memory_pool()?
     }))
 }
+fn read_pcm(mut reader: impl Read, mut push: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+    let mut bytes = [0; 3200];
+    let mut carry = 0;
+    let mut samples = Vec::with_capacity(bytes.len() / 2);
+    loop {
+        let count = match reader.read(&mut bytes[carry..]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            ensure!(carry == 0, "truncated PCM16 sample at EOF");
+            return Ok(());
+        }
+        let (pairs, tail) = bytes[..carry + count].as_chunks::<2>();
+        samples.clear();
+        samples.extend(pairs.iter().map(|&b| i16::from_le_bytes(b) as f32 / 32768.));
+        carry = tail.len();
+        if let Some(&byte) = tail.first() {
+            bytes[0] = byte;
+        }
+        push(&samples)?;
+    }
+}
+
 fn main() -> Result<()> {
     let args = Cli::parse();
     let dir = args.model_dir;
     let output = match args.command {
         Command::Devices => json!(list_devices()?),
+        Command::Stream {
+            interval_ms,
+            options,
+        } => {
+            let recognizer = Recognizer::new(options.config(dir)?)?;
+            let mut stream = recognizer.stream(interval_ms)?;
+            let mut out = io::stdout().lock();
+            let mut emit = |events: Vec<StreamEvent>| -> Result<()> {
+                for event in events {
+                    if args.json {
+                        writeln!(out, "{}", serde_json::to_string(&event)?)?;
+                    } else if interval_ms == 0 {
+                        writeln!(out, "{}", event.text)?;
+                    } else {
+                        let kind = if event.is_final { "final" } else { "partial" };
+                        writeln!(out, "[{kind} {}] {}", event.segment, event.text)?;
+                    }
+                    out.flush()?;
+                }
+                Ok(())
+            };
+            read_pcm(io::stdin().lock(), |pcm| emit(stream.push(pcm)?))?;
+            return emit(stream.finish()?);
+        }
         Command::Info => {
             json!({
                 "name": "SenseVKoice",
@@ -271,4 +328,17 @@ fn timing_series_preserves_order_and_tail() {
     assert_eq!(report["max_ms"], 30.);
     assert_eq!(report["p99_ms"], 30.);
     assert_eq!(stats(&[9.])["p95_minus_p50_ms"], 0.);
+}
+
+#[test]
+fn pcm_byte_boundaries() {
+    let mut samples = Vec::new();
+    let input = (&[0u8][..]).chain(&[128, 255, 127, 0, 0][..]);
+    read_pcm(input, |block| {
+        samples.extend_from_slice(block);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(samples, [-1., 32767. / 32768., 0.]);
+    assert!(read_pcm(&[0u8][..], |_| Ok(())).is_err());
 }

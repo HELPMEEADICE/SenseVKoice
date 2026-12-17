@@ -1,4 +1,5 @@
-//! Offline, single-utterance SenseVoice Small inference.
+//! Local SenseVoice Small inference for files and PCM streams.
+mod stream;
 use anyhow::{Context, Result, ensure};
 use sensevkoice_audio as audio;
 pub use sensevkoice_backend::{Adapter, list_devices};
@@ -14,6 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use stream::{Stream, StreamEvent};
 
 #[derive(Clone, Debug)]
 pub struct RecognizerConfig {
