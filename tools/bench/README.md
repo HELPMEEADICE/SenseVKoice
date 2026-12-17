@@ -68,3 +68,15 @@ Feed 5 s of mono, 16 kHz PCM16 from scratch/5.wav followed by 1 s of silence for
 python tools/bench/native_stream.py scratch/original.exe scratch/stream-base
 python tools/bench/native_stream.py target/release/sensevkoice.exe scratch/stream-new --reference scratch/stream-base
 ```
+
+### Process GPU memory on Windows
+
+The PowerShell counter sampler may miss fast processes. For closer sampling,
+use the Windows PDH API with a 25 ms pause between queries. These runs are
+separate from the latency matrix. Compare dedicated and shared peak counters
+individually because they need not peak together.
+
+```powershell
+python tools/bench/native_wddm.py scratch/original.exe scratch/memory-old.csv
+python tools/bench/native_wddm.py target/release/sensevkoice.exe scratch/memory-new.csv
+```
