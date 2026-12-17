@@ -7,14 +7,15 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 exe = 'sensevkoice.exe' if os.name == 'nt' else 'sensevkoice'
-base = 'SenseVKoice-int8-' + platform.system().lower() + '-' + platform.machine().lower()
-dest = Path('target') / (base + '.zip')
+target = Path(os.environ.get('CARGO_TARGET_DIR', 'target'))
+base = 'SenseVKoice-native-' + platform.system().lower() + '-' + platform.machine().lower()
+dest = target / (base + '.zip')
 registry = Path(os.environ.get('CARGO_HOME', Path.home()/'.cargo')) / 'registry'
 tree = subprocess.check_output(['cargo','tree','--locked','--offline','-p','sensevkoice-cli',
     '--prefix','none','--edges','normal','--format','{p} {l}'],text=True)
 records = sorted({line.removesuffix(' (*)') for line in tree.splitlines() if not line.startswith('sensevkoice')})
 with ZipFile(dest,'w',compression=ZIP_DEFLATED,compresslevel=3,strict_timestamps=False) as z:
-    z.write(Path('target/release')/exe,exe)
+    z.write(target/'release'/exe,exe)
     for asset in ['LICENSE','README.md','README.zh-CN.md','Cargo.lock','Cargo.toml','rust-toolchain.toml']:
         z.write(asset)
     for f in (path for d in ['docs','tools','crates','bindings','tests','benches'] for path in Path(d).rglob('*') if '__pycache__' not in path.parts):
