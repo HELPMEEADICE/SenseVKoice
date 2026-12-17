@@ -80,3 +80,29 @@ individually because they need not peak together.
 python tools/bench/native_wddm.py scratch/original.exe scratch/memory-old.csv
 python tools/bench/native_wddm.py target/release/sensevkoice.exe scratch/memory-new.csv
 ```
+
+### Serialized original versus native runs
+
+Use the two release binaries and a single set of 16 kHz PCM16 WAVs produced
+by native_matrix.py. Run one command at a time after builds and validation
+have finished. Use a fresh output directory for each run. Keep the same
+power settings and leave the driver cache intact. Set RAYON_NUM_THREADS to
+4 for GPU runs. CPU runs use the explicit thread count in each case name.
+
+```powershell
+$env:RAYON_NUM_THREADS = 4
+python tools/bench/paired_matrix.py scratch/original.exe target/release/sensevkoice.exe scratch/fixtures scratch/paired-intel --cases Intel-int8 Intel-fp16 --seconds 5 1 10 --pairs 3
+```
+
+With all options omitted the tool runs three pairs for every device and
+duration. Each pair uses separate processes in opposite order to the previous
+pair. The first program also alternates between durations. Each process runs a
+first inference, five warmups and 30 samples. The harness checks the CPU load
+and process list before launch. It rejects driver or backend fallback, unstable
+tokens, changed transcripts or labels, incorrect precision, length or thread
+count. Review runs.csv alongside the original JSON for each process. The
+other_cpu_pct column estimates background CPU usage from system and child
+process times. On Windows, scheduler accounting and sampling resolution make
+this an approximation. The guard cannot prevent background desktop activity
+after launch. Keep all slow samples. Compare medians of run means separately
+from the median of run P50s and P95s.
