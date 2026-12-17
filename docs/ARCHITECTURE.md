@@ -29,7 +29,7 @@ The CPU packs projection weights at load time. Runtime feature detection selects
 
 ### Vulkan execution
 
-The backend dynamically loads the system Vulkan library. Device selection and creation share one physical-device inventory. FP32 targets Vulkan 1.1, FP16 requires Vulkan 1.2 with half arithmetic and 16-bit storage, and integer dot products use Vulkan 1.3. Hardware capabilities and precision determine which pipelines are created. The model owns buffers, descriptors, pipelines and a single compute queue. Barriers order dependent operations. Up to four frame lengths share scratch buffers while retaining separate command recordings. A fence protects host readback and command buffer reuse. Single-queue execution needs no inter-queue semaphore.
+The backend dynamically loads the system Vulkan library. Device selection and creation share one physical-device inventory. FP32 targets Vulkan 1.1, FP16 requires Vulkan 1.2 with half arithmetic and 16-bit storage, and integer dot products use Vulkan 1.3. Hardware capabilities and precision determine which pipelines are created. The model owns buffers, descriptors, pipelines and a single compute queue. Barriers order dependent operations. Up to 16 frame lengths share scratch buffers while retaining separate command recordings. A fence protects host readback and command buffer reuse. Single-queue execution needs no inter-queue semaphore.
 
 ### Shader development
 

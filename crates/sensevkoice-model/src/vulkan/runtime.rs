@@ -42,7 +42,7 @@ pub(super) struct Runtime {
 }
 const BINDINGS: u32 = 6;
 const SETS: u32 = 1024;
-pub(super) const PLAN_COUNT: usize = 4;
+pub(super) const PLAN_COUNT: usize = 16;
 impl Drop for Runtime {
     fn drop(&mut self) {
         let d = &self.gpu.device;
