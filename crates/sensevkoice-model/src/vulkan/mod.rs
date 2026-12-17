@@ -637,7 +637,11 @@ impl Linear {
                 if narrow { spv!("dot4") } else { spv!("dot8") },
                 spec,
                 params,
-                [groups, t.div_ceil(if narrow { 4 } else { 8 }), 1],
+                if p.n > 2048 {
+                    [t.div_ceil(8), groups, 1]
+                } else {
+                    [groups, t.div_ceil(if narrow { 4 } else { 8 }), 1]
+                },
                 &[words, p.w, p.b, y, rows, cols],
             )?;
         } else if sg {
@@ -658,7 +662,11 @@ impl Linear {
                 },
                 spec,
                 params,
-                [groups, t.div_ceil(8), 1],
+                if p.n > 2048 {
+                    [t.div_ceil(8), groups, 1]
+                } else {
+                    [groups, t.div_ceil(8), 1]
+                },
                 &[x, p.w, p.b, y],
             )?;
         } else {
