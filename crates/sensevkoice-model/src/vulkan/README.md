@@ -1,0 +1,75 @@
+# Vulkan kernel development
+
+The CLI loads the system Vulkan loader at runtime. Cargo embeds the committed
+`spv/*.spv` modules directly. Drivers create compute pipelines on the first
+recording for each shader variant and specialization. Subsequent recordings
+reuse those pipelines within the same model instance.
+
+## Regenerate the offline modules
+
+From the repository root, run the following with Python 3, glslangValidator,
+spirv-opt and spirv-val on PATH. The checked-in modules were built with
+glslang 16.6.0 and SPIRV-Tools 2026.4 on Windows x86-64.
+
+```sh
+python crates/sensevkoice-model/src/vulkan/build.py
+git diff --stat -- crates/sensevkoice-model/src/vulkan/spv
+cargo build --release --locked
+```
+
+The script validates each optimized module against its target Vulkan
+environment. Compiler versions can change the resulting bytes. Commit source
+and module changes together. A normal release build requires none of these
+shader tools.
+
+## Data and synchronization
+
+* Rows are contiguous. Projection weights are K by N. Specialization IDs
+  0 and 1 hold K/4 and N/4, and ID 2 selects bias only, bias plus ReLU, or
+  rounded output plus FP32 residual. The CTC head pads to 25,056 columns.
+  Both diagnostic logits and GPU argmax exclude the last column.
+* The common push constant range holds three 32-bit words. Most kernels
+  consume the frame count in the first word. Normalization and activation
+  quantization use the second for the number of vectors in each row.
+  Weight packing uses K, N/4 and the source offset in half-vector units.
+* The portable GEMM uses two shared tiles and FP32 accumulators. NVIDIA
+  narrow projections can use eight output rows with 18 KiB of shared
+  memory. Intel uses subgroup broadcasts for attention and projections.
+  The FP16 expansion projection interleaves two sums. FFN layer 49 always
+  uses FP32. INT8 projection weights use per-column scales and 64-channel
+  panels except at the padded CTC width. Activation scales are per frame.
+* A 64 MiB coherent staging buffer feeds device-local weights. The staging
+  allocation retires after the upload fence. Each inference uses one compute
+  queue submission and one completion fence. The graph uses pipeline barriers
+  between dependent dispatches. No cross-queue handoff is involved.
+* Up to four frame lengths share the largest normal recording's allocations.
+  Every recording must allocate the same buffers in the same order. Each
+  descriptor uses the logical size of its own recording. Changing this order
+  requires revisiting `Runtime::alloc` and the cache invalidation tests.
+* Diagnostics and timestamp replay use separate recordings. Trace callbacks
+  run after the model mutex is released. Timestamp values are milliseconds
+  summed by operation. Use ordinary inference for end-to-end benchmarks.
+
+## Validate on hardware
+
+Set the Vulkan index to a device reported by `sensevkoice devices`. The
+Khronos validation layer must be installed or its manifest directory must be
+on `VK_LAYER_PATH`. The model test requires a real FP32 checkpoint directory
+and a little-endian FP32 array of normalized 560-wide feature rows.
+
+```powershell
+$env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
+$env:VK_LAYER_VALIDATE_SYNC = "1"
+$env:SVK_TEST_GPU = "0"
+$env:SVK_TEST_MODEL_DIR = (Resolve-Path models/sensevoice-small).Path
+$env:SVK_TEST_CMVN = (Resolve-Path scratch/audio/cmvn.f32).Path
+cargo test --release -p sensevkoice-model vulkan:: -- --ignored --nocapture --test-threads=1
+```
+
+Inspect the layer output even when Rust assertions pass. The hardware tests
+cover partial projection tiles, padding, nonfinite scores, FSMN boundaries,
+CPU versus GPU FP32 captures, nested prediction during trace callbacks,
+recording replacement and timestamp replay. Trace output columns are tensor
+name, maximum absolute error, mean absolute error, relative L1 and cosine.
+Use the separate PyTorch and original-engine regressions to verify each
+precision path independently. Disable validation before collecting timings.
