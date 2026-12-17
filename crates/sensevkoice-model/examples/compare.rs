@@ -34,7 +34,7 @@ fn main() -> Result<()> {
         (4..=6).contains(&args.len()),
         "compare MODEL_DIR CMVN.f32 REFERENCE_DIR [GPU_INDEX] [fp16]"
     );
-    let (device, precision, setup) = if let Some(index) = args.get(4) {
+    let (model, precision) = if let Some(index) = args.get(4) {
         let p = if args.get(5).is_some_and(|a| a == "fp16") {
             Precision::Fp16
         } else {
@@ -42,19 +42,17 @@ fn main() -> Result<()> {
         };
         let gpu = sensevkoice_backend::open(&Device::Vulkan(index.parse()?), p)?;
         eprintln!("{} {:?}", gpu.name, gpu.precision);
-        (gpu.device, gpu.precision, Some(gpu.setup))
+        let precision = gpu.precision;
+        (
+            Model::load_vulkan(
+                Path::new(&args[1]),
+                gpu,
+                std::env::var_os("SVK_PROFILE_INT8").is_some(),
+            )?,
+            precision,
+        )
     } else {
-        eprintln!("Flex CPU FP32");
-        (burn::tensor::Device::flex(), Precision::Fp32, None)
-    };
-    let model = if let Some(s) = setup.filter(|_| std::env::var_os("SVK_BURN_ONLY").is_none()) {
-        if std::env::var_os("SVK_PROFILE_INT8").is_some() {
-            Model::load_intel_int8(Path::new(&args[1]), &device, &s)?
-        } else {
-            Model::load_wgpu(Path::new(&args[1]), &device, precision, &s)?
-        }
-    } else {
-        Model::load(Path::new(&args[1]), &device, precision)?
+        (Model::load_cpu(Path::new(&args[1]))?, Precision::Fp32)
     };
     let data = read(Path::new(&args[2]))?;
     let x = Features {
@@ -65,11 +63,13 @@ fn main() -> Result<()> {
         Precision::Fp32 => 0.9999,
         Precision::Fp16 => 0.99,
     };
+    let mut observed = std::collections::BTreeSet::new();
     let mut expected = Vec::new();
     let mut failed = Vec::new();
     println!("name,max_abs,mean_abs,relative_l1,cosine");
     model.trace(&x, Language::Auto, true, |name, t| {
-        let actual = t.clone().try_into_vec_as::<f32>()?;
+        ensure!(observed.insert(name.to_owned()), "duplicate {name}");
+        let actual = t;
         let reference = read(&Path::new(&args[3]).join(format!("{name}.f32")))?;
         ensure!(actual.len() == reference.len(), "shape mismatch for {name}");
         let (mut max, mut sum, mut norm, mut dot, mut aa, mut bb) = (0f64, 0., 0., 0., 0., 0.);
@@ -94,9 +94,9 @@ fn main() -> Result<()> {
             failed.push(name.to_string())
         }
         if name == "logits" {
-            let vocab = t.dims()[1];
+            let vocab = t.len() / (x.frames + 4);
             expected = ids(&reference, vocab);
-            let found = ids(&actual, vocab);
+            let found = ids(actual, vocab);
             let matches = expected.iter().zip(&found).filter(|(a, b)| a == b).count();
             eprintln!("trace frame agreement {matches}/{}", expected.len());
             ensure!(
@@ -106,6 +106,17 @@ fn main() -> Result<()> {
         }
         Ok(())
     })?;
+    for key in ["embedding", "tp_norm", "logits"] {
+        ensure!(observed.contains(key), "missing {key}");
+    }
+    for i in 0..70 {
+        for prefix in ["attention", "fsmn", "layer"] {
+            ensure!(
+                observed.contains(&format!("{prefix}{i}")),
+                "missing {prefix}{i}"
+            );
+        }
+    }
     let prediction = model.predict(&x, Language::Auto, true)?;
     let matches = expected
         .iter()
