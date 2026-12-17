@@ -7,15 +7,25 @@ fn rows(n: usize) -> usize {
     if n == 512 { 2 } else { 4 }
 }
 
-// Each slot holds 64 vec4f for A and K-step × 16 vec4f for B.
+// Use a single warp on narrow projections. At 87 frames this spreads the
+// same 176 warps across 176 independent groups instead of 88 barrier pairs.
+fn width(n: usize) -> usize {
+    16 * rows(n)
+}
+
+// Each slot holds one vec4f of A and four vec4f of B per invocation.
 // K must contain complete pairs of tiles. The first 560-wide projection stays generic.
 pub(super) fn supports(k: usize, n: usize, shared_bytes: u32) -> bool {
-    let required = if n == 512 { 18_432 } else { 10_240 };
+    let required = (width(n) * 2 * 5 * 16) as u32;
     matches!((k, n), (512, 512 | 1536 | 2048 | 25056) | (2048, 512)) && shared_bytes >= required
 }
 
 pub(super) fn grid(t: usize, n: usize) -> (u32, u32, u32) {
-    (n.div_ceil(64) as u32, t.div_ceil(4 * rows(n)) as u32, 1)
+    (
+        n.div_ceil(width(n)) as u32,
+        t.div_ceil(4 * rows(n)) as u32,
+        1,
+    )
 }
 
 pub(super) fn shader(k: usize, n: usize, relu: bool) -> String {
@@ -29,7 +39,9 @@ pub(super) fn down_residual() -> String {
 fn generate(k: usize, n: usize, relu: bool, residual: bool) -> String {
     let rows = rows(n);
     let tile = 4 * rows;
-    let step = 16 / rows;
+    let lanes = width(n);
+    let cols = lanes / 4;
+    let step = 4; // vec4 values per row of A in both tile shapes
     debug_assert!(k.is_multiple_of(8 * step) && n.is_multiple_of(4));
     let mut s = format!(
         r#"
@@ -40,10 +52,10 @@ const N4 = {n4}u;
 @group(0) @binding(1) var<storage, read> b: array<vec4h>;
 @group(0) @binding(2) var<storage, read> bias: array<vec4h>;
 @group(0) @binding(3) var<storage, read_write> c: array<{output}>;
-var<workgroup> lhs: array<vec4f, 128>;
+var<workgroup> lhs: array<vec4f, {lhs_len}>;
 var<workgroup> rhs: array<vec4f, {vectors}>;
 
-@compute @workgroup_size(16, 4)
+@compute @workgroup_size({cols}, 4)
 fn main(@builtin(global_invocation_id) id: vec3u,
         @builtin(local_invocation_id) lid: vec3u,
         @builtin(workgroup_id) wid: vec3u,
@@ -56,14 +68,15 @@ fn main(@builtin(global_invocation_id) id: vec3u,
 "#,
         output = if residual { "vec4f" } else { "vec4h" },
         // All invocations must reach the barriers, including the CTC tail.
-        column = if n.is_multiple_of(64) {
+        column = if n.is_multiple_of(lanes) {
             "j"
         } else {
             "min(j, N4 - 1u)"
         },
         k4 = k / 4,
         n4 = n / 4,
-        vectors = step * 128,
+        lhs_len = 2 * lanes,
+        vectors = step * 2 * lanes,
     );
     for r in 0..rows {
         writeln!(s, "    var acc{r} = vec4f(0.0);").unwrap();
@@ -74,7 +87,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
         writeln!(
             s,
             "    rhs[lane + {}u] = vec4f(b[bj + {}u * N4]);",
-            u * 64,
+            u * lanes,
             u * 4
         )
         .unwrap();
@@ -101,11 +114,11 @@ fn main(@builtin(global_invocation_id) id: vec3u,
         for u in 0..step {
             s += "        {\n";
             for r in 0..rows {
-                let off = slot * 64 + step * r + u;
-                writeln!(s, "            let a{r} = lhs[lid.y * 16u + {off}u];").unwrap();
+                let off = slot * lanes + step * r + u;
+                writeln!(s, "            let a{r} = lhs[lid.y * {cols}u + {off}u];").unwrap();
             }
             for (p, lane) in ["x", "y", "z", "w"].iter().enumerate() {
-                let off = slot * 64 * step + u * 64 + p * 16;
+                let off = slot * lanes * step + u * lanes + p * cols;
                 writeln!(s, "            let b{p} = rhs[lid.x + {off}u];").unwrap();
                 for r in 0..rows {
                     writeln!(
@@ -117,19 +130,19 @@ fn main(@builtin(global_invocation_id) id: vec3u,
             }
             s += "        }\n";
         }
-        writeln!(s, "        lhs[lane + {}u] = vec4f(next_a);", other * 64).unwrap();
+        writeln!(s, "        lhs[lane + {}u] = vec4f(next_a);", other * lanes).unwrap();
         for u in 0..step {
             writeln!(
                 s,
                 "        rhs[lane + {}u] = vec4f(next_b{u});",
-                (other * step + u) * 64
+                (other * step + u) * lanes
             )
             .unwrap();
         }
         s += "        }\n";
     }
     s += "    }\n";
-    if !n.is_multiple_of(64) {
+    if !n.is_multiple_of(lanes) {
         s += "    if (j >= N4) { return; }\n";
     }
     s += "    let beta = vec4f(bias[j]);\n";
@@ -163,19 +176,19 @@ mod tests {
 
     #[test]
     fn tile_limits() {
-        assert_eq!(grid(87, 512), (8, 11, 1));
+        assert_eq!(grid(87, 512), (16, 11, 1));
         assert_eq!(grid(87, 1536), (24, 6, 1));
         assert!(supports(512, 2048, 10240));
         assert!(!supports(512, 2048, 10239));
-        assert!(supports(2048, 512, 18432));
-        assert!(!supports(2048, 512, 18431));
+        assert!(supports(2048, 512, 5120));
+        assert!(!supports(2048, 512, 5119));
         assert!(!supports(560, 1536, 32768));
         assert!(supports(512, 25056, 32768));
         assert_eq!(grid(87, 25056), (392, 6, 1));
     }
 
     #[test]
-    #[ignore = "requires NVIDIA Vulkan FP16 and 18 KiB shared memory"]
+    #[ignore = "requires NVIDIA Vulkan FP16 and 10 KiB shared memory"]
     fn nvidia_pipelined_projections() -> Result<()> {
         let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
         let dev = &gpu.setup.device;
