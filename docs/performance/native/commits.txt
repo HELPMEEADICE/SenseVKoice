@@ -1,0 +1,53 @@
+1e98dbd test: export final normalization and collect full native benchmark matrix
+269356f refactor: replace framework device registration with dynamically loaded Vulkan and trim dependency graph
+1ec2660 feat: implement native CPU SANM with FP32 packed projections, streaming CTC reduction and SIMD dispatch
+11da0aa feat: compile SANM, subgroup, INT8 and tiled projection kernels offline to SPIR-V
+13a5193 test: compare recognition, streaming, WDDM and latency by device
+596cde3 refactor: integrate native checkpoint reader, inference dispatch and full SANM diagnostics
+1d911a8 test: require all per-layer traces for every device and document regression commands
+261048b feat: own Vulkan memory, staging, descriptor plans, timestamp queries and synchronous replay
+1174189 build: validate embedded SPIR-V in CI and align packages with native release builds
+80943f7 test: capture original same-precision traces including final normalization
+b8c52c0 perf: reuse projection kernels for tiled QK and AV with bounded softmax scratch
+94d3e0a feat: integrate resident Vulkan SANM inference, INT8 projections and diagnostics
+ef4b100 fix: replay timestamp recording for consecutive GPU profiles
+a2115a3 test: measure repeated live PCM segments with partial and final event comparison
+1b06e78 test: record original multilingual output and 2556 PyTorch comparisons
+694f0e5 perf: stream packed weight writes, fuse FFN activation and cap CTC scratch
+dba8a38 perf: use Intel subgroup AV reductions and wide projection kernels for FP32 and CTC
+a6b2cbb perf: swizzle shared keys and prefetch NVIDIA value tiles
+59cb7fc test: replay checked-in outputs and reject silent precision changes
+a7ab144 perf: cache four Vulkan segment recordings sharing fenced scratch allocations
+36610f9 test: combine per-device tensor results without dropping failed cases
+bd8f4f8 perf: quantize staged weights on Intel GPU and broadcast QK tiles
+09e2d37 fix: allow nested CPU inference from trace callbacks and test SANM boundary behavior
+96e17eb perf: overlap Vulkan projection prefetch and shared tile consumption
+a3e7bfe perf: share transient QKV, FFN and CTC storage across nonoverlapping lifetimes
+32f5fa3 test: verify partial GPU tiles, FSMN boundaries and argmax error handling
+768de1e fix: release diagnostic captures before callbacks and report allocated buffer sizes
+9f74cff test: compare fixed-size filterbank rows by reference
+34c6e10 test: compare all FP32 Vulkan tensor captures and exercise recording cache and reentrant callbacks
+c1ccc85 docs: document Vulkan shader variants, plan invariants and hardware validation
+3afe068 perf: restore eight-lane Intel and 32-lane NVIDIA normalization trees
+3674aa4 perf: specialize NVIDIA softmax storage by rounded frame capacity
+07e7280 test: check signed Intel dot products, panel strides and zero scales against scalar results
+949a863 docs: explain native layouts, fallback and repeatable PCM streaming measurements
+7009e9d perf: reuse growing partial transcript recordings across streaming utterances
+c17e17f perf: dispatch small NVIDIA attention tiles for short sequences
+a5c4603 test: preserve original GPU timings and separate overlapping runs
+ffa0c27 fix: gate Intel subgroup kernels on negotiated Vulkan version and minimum dot width
+3c8d0b1 perf: scope inter-dispatch barriers to compute and synchronize copies explicitly
+1f54b1a test: exercise Vulkan plan eviction after streaming cache expansion
+86dc3c6 fix: prefer large compatible Vulkan heaps over constrained BAR apertures
+3eb8863 test: measure GEMM warmups and samples on one resident recording
+1a2cf37 perf: use FP16 subgroup broadcasts where extended types are available
+07972ba test: exercise portable Vulkan kernels without changing device selection
+e4e4298 test: record 5112 layer comparisons and multilingual agreement across six execution modes
+cf18809 test: sample per-process GPU memory through Windows PDH during independent runs
+7a487dc test: reject malformed checkpoints and verify packed weight selection
+65e3c70 test: compare Intel INT8 in alternating builds at identical precision
+b226590 docs: publish native runtime, portability and layer agreement results
+0a30c3f test: document native CPU matrix with independent original short-input retests
+e87a93c perf: reuse paired half loads and fuse Intel FFN residual after rounding
+e5431aa perf: specialize Intel quantization width and avoid paired loads on short sequences
+2fca171 fix: preserve Intel half rounding before FP32 residual addition

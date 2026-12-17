@@ -1,0 +1,11 @@
+build,device,samples,peak_dedicated_bytes,peak_shared_bytes
+before,Intel-fp16,126,28672,590999552
+before,Intel-int8,116,28672,472862720
+before,Intel-fp32,234,28672,1256050688
+after,Intel-fp16,125,28672,567943168
+after,Intel-int8,116,28672,436150272
+after,Intel-fp32,215,28672,1040134144
+before,NVIDIA-fp16,52,600018944,41848832
+before,NVIDIA-fp32,130,1186095104,37654528
+after,NVIDIA-fp16,80,547749888,82219008
+after,NVIDIA-fp32,86,1020186624,82219008
