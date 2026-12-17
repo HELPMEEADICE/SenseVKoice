@@ -25,7 +25,7 @@ impl Projection {
                 let width = (n - j * N).min(N);
                 for (row, dst) in rows
                     .chunks_exact(n)
-                    .zip(panel[i * 32 * N..].chunks_exact_mut(N))
+                    .zip(panel[i * 32 * N..].as_chunks_mut::<N>().0)
                 {
                     dst[..width].copy_from_slice(&row[j * N..j * N + width]);
                 }
@@ -37,7 +37,11 @@ impl Projection {
     pub(super) fn apply(&self, x: &[f32], y: &mut [f32], scratch: &mut Vec<f32>) {
         let m = x.len() / self.k;
         assert_eq!(y.len(), m * self.n);
-        scratch.resize(m * self.bias.len(), 0.);
+        let size = m * self.bias.len();
+        if scratch.len() < size {
+            scratch.resize(size, 0.);
+        }
+        let scratch = &mut scratch[..size];
         self.multiply(x, 0, scratch);
         y.par_chunks_mut(self.n).enumerate().for_each(|(row, dst)| {
             for (j, cols) in dst.chunks_mut(N).enumerate() {
@@ -85,9 +89,9 @@ fn select() -> Kernel {
 }
 
 fn scalar(x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32], k: usize) {
-    for (row, out) in x.chunks_exact(k).zip(dst.chunks_exact_mut(N)) {
+    for (row, out) in x.chunks_exact(k).zip(dst.as_chunks_mut::<N>().0) {
         let mut acc = [0.; N];
-        for (&v, weights) in row.iter().zip(w.chunks_exact(N)) {
+        for (&v, weights) in row.iter().zip(w.as_chunks::<N>().0) {
             for i in 0..N {
                 acc[i] += v * weights[i];
             }
@@ -227,6 +231,113 @@ impl Projection {
     }
 }
 
+// Each head packs K^T and V once, then uses the projection microkernel
+// for both products. Retain only twelve score rows per active worker.
+pub(super) fn attention(qkv: &[f32], dst: &mut [f32], work: &mut [f32]) {
+    let t = qkv.len() / 1536;
+    let padded = t.next_multiple_of(N);
+    assert!(work.len() >= 512 * (2 * t + padded));
+    let kernel = select();
+    const M: usize = 12;
+    let (heads, buf) = work.split_at_mut(t * 512);
+    let stride = (padded + t) * 128;
+    heads
+        .par_chunks_exact_mut(t * 128)
+        .zip(buf.par_chunks_exact_mut(stride))
+        .enumerate()
+        .for_each(|(head, (out, buf))| {
+            let offset = head * 128;
+            let (keys, values) = buf.split_at_mut(padded * 128);
+            for (panel, frames) in keys
+                .as_chunks_mut::<{ N * 128 }>()
+                .0
+                .iter_mut()
+                .zip(qkv.chunks(N * 1536))
+            {
+                for (j, row) in frames.as_chunks::<1536>().0.iter().enumerate() {
+                    for i in 0..128 {
+                        panel[i * N + j] = row[512 + offset + i];
+                    }
+                }
+            }
+            for (j, panel) in values.chunks_exact_mut(N * t).enumerate() {
+                let start = 1024 + offset + j * N;
+                for (row, v) in qkv
+                    .as_chunks::<1536>()
+                    .0
+                    .iter()
+                    .zip(panel.as_chunks_mut::<N>().0)
+                {
+                    v.copy_from_slice(&row[start..start + N]);
+                }
+            }
+            out.par_chunks_mut(M * 128).enumerate().for_each_init(
+                || vec![0.; M * t],
+                |score, (block, result)| {
+                    let m = result.len() / 128;
+                    let mut query = [0.; M * 128];
+                    for (row, q) in qkv[block * M * 1536..]
+                        .as_chunks::<1536>()
+                        .0
+                        .iter()
+                        .zip(query.as_chunks_mut::<128>().0)
+                    {
+                        for i in 0..128 {
+                            q[i] = row[offset + i] * 128f32.sqrt().recip();
+                        }
+                    }
+                    let mut tile = [0.; M * N];
+                    let score = &mut score[..m * t];
+                    for (j, w) in keys.as_chunks::<{ N * 128 }>().0.iter().enumerate() {
+                        // SAFETY: kernel selected for this CPU. Dimensions are
+                        // [m,128] * [128,N] -> [m,N], with m <= M.
+                        unsafe {
+                            kernel(&query[..m * 128], w, &[0.; N], &mut tile[..m * N], 128);
+                        }
+                        let len = (t - j * N).min(N);
+                        for (row, v) in score.chunks_exact_mut(t).zip(tile.as_chunks::<N>().0) {
+                            row[j * N..j * N + len].copy_from_slice(&v[..len]);
+                        }
+                    }
+                    for row in score.chunks_exact_mut(t) {
+                        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.;
+                        for s in row.iter_mut() {
+                            *s = (*s - max).exp();
+                            sum += *s;
+                        }
+                        for s in row {
+                            *s /= sum;
+                        }
+                    }
+                    for (j, w) in values.chunks_exact(N * t).enumerate() {
+                        // SAFETY: same ISA and tile bound, [m,t] * [t,N] -> [m,N].
+                        unsafe {
+                            kernel(score, w, &[0.; N], &mut tile[..m * N], t);
+                        }
+                        for (row, v) in result
+                            .as_chunks_mut::<128>()
+                            .0
+                            .iter_mut()
+                            .zip(tile.as_chunks::<N>().0)
+                        {
+                            row[j * N..j * N + N].copy_from_slice(v);
+                        }
+                    }
+                },
+            );
+        });
+    for (head, data) in heads.chunks_exact(t * 128).enumerate() {
+        for (row, v) in dst
+            .as_chunks_mut::<512>()
+            .0
+            .iter_mut()
+            .zip(data.as_chunks::<128>().0)
+        {
+            row[head * 128..head * 128 + 128].copy_from_slice(v);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +366,30 @@ mod tests {
                     }
                 }
                 assert_eq!(ids[r], top);
+            }
+        }
+    }
+
+    #[test]
+    fn attention_partial_tiles() {
+        for t in [1usize, 5, 12, 16, 49] {
+            let mut qkv = vec![0.; t * 1536];
+            for (r, row) in qkv.as_chunks_mut::<1536>().0.iter_mut().enumerate() {
+                for h in 0..4 {
+                    row[h * 128] = 128f32.sqrt();
+                    row[512 + h * 128] = (r * (h + 1)) as f32;
+                    row[1024 + h * 128..1024 + (h + 1) * 128].fill((r + h) as f32);
+                }
+            }
+            let mut result = vec![0.; t * 512];
+            let mut work = vec![f32::NAN; 512 * (2 * t + t.next_multiple_of(16))];
+            attention(&qkv, &mut result, &mut work);
+            for (i, row) in result.as_chunks::<128>().0.iter().enumerate() {
+                let h = i % 4;
+                let p = |r: usize| (-(((t - 1 - r) * (h + 1)) as f32)).exp();
+                let expected =
+                    (0..t).map(|r| p(r) * (r + h) as f32).sum::<f32>() / (0..t).map(p).sum::<f32>();
+                assert!(row.iter().all(|&v| (v - expected).abs() < 1e-4));
             }
         }
     }
