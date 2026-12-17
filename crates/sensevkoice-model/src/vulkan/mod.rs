@@ -107,35 +107,19 @@ fn projection(
     let b = rt.upload(&param(r, &format!("{key}.bias"), &[n], h)?)?;
     let n = n.next_multiple_of(4);
     let (w, scale) = if int8 {
-        let mut scales = vec![1e-12f32; n];
-        let mut tmp = vec![0f32; k * n];
-        let halves: &[u16] =
-            bytemuck::try_cast_slice(&raw).map_err(|_| anyhow::anyhow!("unaligned FP16"))?;
-        use half::slice::HalfBitsSliceExt;
-        halves
-            .reinterpret_cast::<f16>()
-            .convert_to_f32_slice(&mut tmp);
-        for row in tmp.chunks_exact(n) {
-            for (s, x) in scales.iter_mut().zip(row) {
-                *s = s.max(x.abs());
-            }
-        }
-        for s in &mut scales {
-            *s /= 127.;
-        }
-        let mut packed = vec![0u8; k * n];
-        for (group, dst) in tmp.chunks_exact(4 * n).zip(packed.chunks_exact_mut(4 * n)) {
-            for (p, row) in group.chunks_exact(n).enumerate() {
-                for j in 0..n {
-                    dst[j * 4 + p] =
-                        (row[j] / scales[j]).round_ties_even().clamp(-127., 127.) as i8 as u8;
-                }
-            }
-        }
-        (
-            rt.upload(&packed)?,
-            Some(rt.upload(bytemuck::cast_slice(&scales))?),
-        )
+        let (src, offset) = rt.stage(&raw)?;
+        ensure!(offset % 8 == 0, "misaligned quantization input");
+        let w = rt.alloc((k * n) as u64, false)?;
+        let scale = rt.alloc((n * 4) as u64, false)?;
+        rt.dispatch(
+            "pack",
+            spv!("pack"),
+            [0; 3],
+            [k as u32, n as u32 / 4, (offset / 8) as u32],
+            [(n as u32).div_ceil(256), 1, 1],
+            &[src, w, scale],
+        )?;
+        (w, Some(scale))
     } else {
         (rt.upload(&raw)?, None)
     };
@@ -316,18 +300,26 @@ impl Encoder {
                 &[src, b.first[0], b.first[1], normed],
             )?;
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
+            let intel_attention = rt.gpu.properties.vendor_id == 0x8086
+                && rt.gpu.subgroup >= 8
+                && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2;
             rt.dispatch(
                 "qk",
-                spv!("qk", h),
+                if intel_attention {
+                    spv!("intel_qk", h)
+                } else {
+                    spv!("qk", h)
+                },
                 [0; 3],
                 params,
-                [t.div_ceil(16), t.div_ceil(16), 4],
+                [
+                    t.div_ceil(16),
+                    t.div_ceil(if intel_attention { 8 } else { 16 }),
+                    4,
+                ],
                 &[qkv, scores],
             )?;
-            if rt.gpu.properties.vendor_id == 0x8086
-                && rt.gpu.subgroup >= 8
-                && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2
-            {
+            if intel_attention {
                 rt.dispatch(
                     "softmax",
                     spv!("softmax"),
