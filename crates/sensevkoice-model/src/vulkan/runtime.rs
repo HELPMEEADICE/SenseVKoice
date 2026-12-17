@@ -43,6 +43,37 @@ pub(super) struct Runtime {
 const BINDINGS: u32 = 6;
 const SETS: u32 = 1024;
 pub(super) const PLAN_COUNT: usize = 16;
+/// A discrete card can expose a small host-visible BAR as its *last*
+/// device-local type. Prefer the larger compatible heap for resident
+/// tensors. Keep the existing last-type preference for equal heaps (UMA
+/// and full-size BAR) and prefer cached coherent mappings for readback.
+fn memory_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    req: vk::MemoryRequirements,
+    host: bool,
+) -> Option<u32> {
+    let flags = if host {
+        Mem::HOST_VISIBLE | Mem::HOST_COHERENT
+    } else {
+        Mem::DEVICE_LOCAL
+    };
+    (0..mem.memory_type_count)
+        .filter_map(|i| {
+            let ty = mem.memory_types[i as usize];
+            let heap = mem.memory_heaps[ty.heap_index as usize].size;
+            (req.memory_type_bits & (1 << i) != 0
+                && ty.property_flags.contains(flags)
+                && heap >= req.size)
+                .then_some((
+                    i,
+                    host && ty.property_flags.contains(Mem::HOST_CACHED),
+                    heap,
+                ))
+        })
+        .max_by_key(|&(_, cached, size)| (cached, size))
+        .map(|(i, _, _)| i)
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         let d = &self.gpu.device;
@@ -184,11 +215,6 @@ impl Runtime {
             });
         }
         let mem = &self.gpu.memory;
-        let flags = if host {
-            Mem::HOST_VISIBLE | Mem::HOST_COHERENT
-        } else {
-            Mem::DEVICE_LOCAL
-        };
         let usage = Usage::TRANSFER_SRC | Usage::TRANSFER_DST | Usage::STORAGE_BUFFER;
         // SAFETY: exclusive access; matching memory type, alignment zero and
         // requirement size are checked before binding. Drop covers failures.
@@ -209,17 +235,8 @@ impl Runtime {
                 memory: Default::default(),
             });
             let req = d.get_buffer_memory_requirements(handle);
-            let ty = (0..mem.memory_type_count)
-                .filter(|i| {
-                    req.memory_type_bits & (1 << i) != 0
-                        && mem.memory_types[*i as usize].property_flags.contains(flags)
-                })
-                .max_by_key(|i| {
-                    host && mem.memory_types[*i as usize]
-                        .property_flags
-                        .contains(Mem::HOST_CACHED)
-                })
-                .context("no matching Vulkan memory type")?;
+            let ty = memory_type(mem, req, host)
+                .context("no compatible Vulkan memory heap large enough for buffer")?;
             let memory = d.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -582,5 +599,64 @@ impl Runtime {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn memory_type_respects_bar_capacity_and_mapping_flags() {
+        let mut mem = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            memory_type_count: 4,
+            ..Default::default()
+        };
+        mem.memory_heaps[0].size = 8 << 30;
+        mem.memory_heaps[1].size = 16 << 30;
+        mem.memory_heaps[2].size = 256 << 20;
+        let coherent = Mem::HOST_VISIBLE | Mem::HOST_COHERENT;
+        mem.memory_types[0] = vk::MemoryType {
+            heap_index: 0,
+            property_flags: Mem::DEVICE_LOCAL,
+        };
+        mem.memory_types[1] = vk::MemoryType {
+            heap_index: 1,
+            property_flags: coherent | Mem::HOST_CACHED,
+        };
+        mem.memory_types[2] = vk::MemoryType {
+            heap_index: 1,
+            property_flags: Mem::HOST_VISIBLE,
+        };
+        mem.memory_types[3] = vk::MemoryType {
+            heap_index: 2,
+            property_flags: Mem::DEVICE_LOCAL | coherent,
+        };
+        let mut req = vk::MemoryRequirements {
+            size: 64 << 20,
+            memory_type_bits: 0xf,
+            alignment: 256,
+        };
+        assert_eq!(memory_type(&mem, req, false), Some(0));
+        assert_eq!(memory_type(&mem, req, true), Some(1));
+        req.memory_type_bits = 0b1100;
+        assert_eq!(memory_type(&mem, req, true), Some(3));
+        assert_eq!(memory_type(&mem, req, false), Some(3));
+        req.size = 512 << 20;
+        assert_eq!(memory_type(&mem, req, false), None);
+        assert_eq!(memory_type(&mem, req, true), None);
+        // Full-size BAR shares VRAM with the first type. Retain the
+        // previously used type when both point at the same heap.
+        mem.memory_types[3].heap_index = 0;
+        req.memory_type_bits = 0xf;
+        assert_eq!(memory_type(&mem, req, false), Some(3));
+        assert_eq!(memory_type(&mem, req, true), Some(1));
+        // Unified memory: every type addresses heap zero.
+        for ty in &mut mem.memory_types[..4] {
+            ty.heap_index = 0;
+            ty.property_flags |= Mem::DEVICE_LOCAL;
+        }
+        assert_eq!(memory_type(&mem, req, false), Some(3));
+        assert_eq!(memory_type(&mem, req, true), Some(1));
     }
 }
