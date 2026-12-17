@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+RO(0,V,x); RW(1,int,ids);
+layout(local_size_x=128) in;
+shared vec2 tmp[128];
+vec2 winner(vec2 a,vec2 b){
+    if(b.y<0 || (a.y>=0 && (b.x>a.x || (b.x==a.x && b.y<a.y)))) return b;
+    return a;
+}
+void main(){
+    vec2 a=vec2(-3.402823466e38,25055);
+    for(uint i=lane;i<6264;i+=128){
+        vec4 v=vec4(x[g.x*6264+i]);
+        unroll_for(uint j=0;j<4;j++) if(i*4+j<25055)
+            a=winner(a,vec2(v[j],isinf(v[j])||isnan(v[j]) ? -1.0 : float(i*4+j)));
+    }
+    tmp[lane]=a;
+    barrier();
+    for(uint i=64;i>0;i>>=1){
+        if(lane<i) tmp[lane]=winner(tmp[lane],tmp[lane+i]);
+        barrier();
+    }
+    if(lane==0) ids[g.x]=int(tmp[0].y);
+}

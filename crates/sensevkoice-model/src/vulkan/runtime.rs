@@ -1,0 +1,522 @@
+//! Private single-queue executor. Each Runtime belongs to one Encoder mutex.
+//! Buffers in the prefix survive plan replacement. Tail buffers belong only
+//! to the current recording. A successful submission always waits its fence.
+use super::*;
+use ash::vk::{
+    self, AccessFlags as Access, BufferUsageFlags as Usage, MemoryPropertyFlags as Mem,
+    PipelineStageFlags as Stage,
+};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+pub(super) struct Buf {
+    handle: vk::Buffer,
+    pub size: u64,
+    index: usize,
+}
+struct Allocation {
+    buf: Buf,
+    memory: vk::DeviceMemory,
+}
+type Key = (&'static str, [u32; 3]);
+pub(super) struct Runtime {
+    pub gpu: Arc<Gpu>,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    cache: vk::PipelineCache,
+    descriptors: vk::DescriptorPool,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    query: vk::QueryPool,
+    buffers: Vec<Allocation>,
+    pipelines: HashMap<Key, vk::Pipeline>,
+    pub labels: Vec<&'static str>,
+    pub profile: bool,
+    stage: Option<Buf>,
+    used: u64,
+}
+const BINDINGS: u32 = 6;
+const SETS: u32 = 1024;
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let d = &self.gpu.device;
+        // SAFETY: all submissions are synchronous. On partial initialization
+        // null destruction handles are permitted. Arc keeps the device alive.
+        unsafe {
+            d.destroy_command_pool(self.pool, None);
+            d.destroy_query_pool(self.query, None);
+            d.destroy_fence(self.fence, None);
+            d.destroy_descriptor_pool(self.descriptors, None);
+            for p in self.pipelines.values() {
+                d.destroy_pipeline(*p, None);
+            }
+            d.destroy_pipeline_cache(self.cache, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+        self.truncate(0);
+    }
+}
+
+impl Runtime {
+    pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+        let l = gpu.properties.limits;
+        ensure!(
+            l.max_per_stage_descriptor_storage_buffers >= BINDINGS
+                && l.max_descriptor_set_storage_buffers >= BINDINGS,
+            "six storage bindings required"
+        );
+        let mut r = Self {
+            gpu,
+            pool: Default::default(),
+            cmd: Default::default(),
+            fence: Default::default(),
+            cache: Default::default(),
+            descriptors: Default::default(),
+            layout: Default::default(),
+            set_layout: Default::default(),
+            query: Default::default(),
+            buffers: vec![],
+            pipelines: HashMap::new(),
+            labels: vec![],
+            profile: false,
+            stage: None,
+            used: 0,
+        };
+        let d = &r.gpu.device;
+        let compute = vk::ShaderStageFlags::COMPUTE;
+        let storage = vk::DescriptorType::STORAGE_BUFFER;
+        let bindings: Vec<_> = (0..BINDINGS)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(storage)
+                    .descriptor_count(1)
+                    .stage_flags(compute)
+            })
+            .collect();
+        // SAFETY: the selected family supports compute. Borrowed layout slices
+        // survive the immediate calls and every returned handle is owned by r.
+        unsafe {
+            r.pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(r.gpu.family),
+                None,
+            )?;
+            r.cmd = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(r.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            r.fence = d.create_fence(&Default::default(), None)?;
+            r.cache = d.create_pipeline_cache(&Default::default(), None)?;
+            r.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            r.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[r.set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(compute)
+                        .size(12)]),
+                None,
+            )?;
+            r.descriptors = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(SETS)
+                    .pool_sizes(&[vk::DescriptorPoolSize {
+                        ty: storage,
+                        descriptor_count: SETS * BINDINGS,
+                    }]),
+                None,
+            )?;
+        }
+        Ok(r)
+    }
+    pub fn count(&self) -> usize {
+        self.buffers.len()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.buffers.iter().map(|a| a.buf.size).sum()
+    }
+    pub fn truncate(&mut self, n: usize) {
+        let d = &self.gpu.device;
+        for a in self.buffers.drain(n..) {
+            // SAFETY: called only after the last fence or before submission.
+            unsafe {
+                d.destroy_buffer(a.buf.handle, None);
+                d.free_memory(a.memory, None);
+            }
+        }
+    }
+    pub fn alloc(&mut self, size: u64, host: bool) -> Result<Buf> {
+        ensure!(
+            size > 0 && size.is_multiple_of(4),
+            "invalid buffer length {size}"
+        );
+        let d = &self.gpu.device;
+        let mem = &self.gpu.memory;
+        let flags = if host {
+            Mem::HOST_VISIBLE | Mem::HOST_COHERENT
+        } else {
+            Mem::DEVICE_LOCAL
+        };
+        let usage = Usage::TRANSFER_SRC | Usage::TRANSFER_DST | Usage::STORAGE_BUFFER;
+        // SAFETY: exclusive access; matching memory type, alignment zero and
+        // requirement size are checked before binding. Drop covers failures.
+        unsafe {
+            let handle = d.create_buffer(
+                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                None,
+            )?;
+            let buf = Buf {
+                handle,
+                size,
+                index: self.count(),
+            };
+            self.buffers.push(Allocation {
+                buf,
+                memory: Default::default(),
+            });
+            let req = d.get_buffer_memory_requirements(handle);
+            let ty = (0..mem.memory_type_count)
+                .filter(|i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && mem.memory_types[*i as usize].property_flags.contains(flags)
+                })
+                .max_by_key(|i| {
+                    host && mem.memory_types[*i as usize]
+                        .property_flags
+                        .contains(Mem::HOST_CACHED)
+                })
+                .context("no matching Vulkan memory type")?;
+            let memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )?;
+            self.buffers[buf.index].memory = memory;
+            d.bind_buffer_memory(handle, memory, 0)?;
+            Ok(buf)
+        }
+    }
+    pub fn write(&self, b: Buf, offset: u64, data: &[u8]) -> Result<()> {
+        ensure!(offset + data.len() as u64 <= b.size, "upload overflow");
+        let d = &self.gpu.device;
+        let m = self.buffers[b.index].memory;
+        // SAFETY: private coherent staging allocation, unmapped and idle,
+        // disjoint from input. Bounds above cover the entire copy.
+        unsafe {
+            let ptr = d.map_memory(m, offset, data.len() as u64, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast(), data.len());
+            d.unmap_memory(m);
+        }
+        Ok(())
+    }
+    pub fn read(&self, b: Buf, size: usize) -> Result<Vec<u8>> {
+        ensure!(size as u64 <= b.size, "read overflow");
+        let d = &self.gpu.device;
+        let m = self.buffers[b.index].memory;
+        let mut data = vec![0; size];
+        // SAFETY: the completed fence makes the copied coherent staging
+        // range visible. Mapping is private until the matching unmap.
+        unsafe {
+            let ptr = d.map_memory(m, 0, size as u64, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(ptr.cast(), data.as_mut_ptr(), size);
+            d.unmap_memory(m);
+        }
+        Ok(data)
+    }
+    pub fn upload(&mut self, data: &[u8]) -> Result<Buf> {
+        let size = data.len() as u64;
+        let stage = self.stage.context("staging not initialized")?;
+        if self.used + size > stage.size {
+            self.finish()?;
+            self.submit()?;
+            self.begin(false)?;
+            self.used = 0;
+        }
+        self.write(stage, self.used, data)?;
+        let dst = self.alloc(size, false)?;
+        // SAFETY: both buffers are live; the write checked source bounds.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer(
+                self.cmd,
+                stage.handle,
+                dst.handle,
+                &[vk::BufferCopy::default().src_offset(self.used).size(size)],
+            );
+        }
+        self.used += size;
+        Ok(dst)
+    }
+    pub fn start_upload(&mut self) -> Result<()> {
+        self.stage = Some(self.alloc(64 << 20, true)?);
+        self.begin(false)
+    }
+    pub fn end_upload(&mut self) -> Result<()> {
+        self.finish()?;
+        self.submit()?;
+        // Preserve indices of resident allocations; release the staging block.
+        let stage = self.stage.take().context("missing stage")?;
+        let a = &mut self.buffers[stage.index];
+        // SAFETY: upload fence is signaled, no later commands use staging.
+        unsafe {
+            self.gpu.device.destroy_buffer(a.buf.handle, None);
+            self.gpu.device.free_memory(a.memory, None);
+        }
+        a.buf.handle = Default::default();
+        a.memory = Default::default();
+        a.buf.size = 0;
+        Ok(())
+    }
+    pub fn begin(&mut self, profile: bool) -> Result<()> {
+        let d = &self.gpu.device;
+        self.labels.clear();
+        self.profile = profile;
+        // SAFETY: no outstanding work from previous plan. The pool owns
+        // this primary command buffer, and the query count covers all sets.
+        unsafe {
+            d.reset_command_pool(self.pool, Default::default())?;
+            d.reset_descriptor_pool(self.descriptors, Default::default())?;
+            d.begin_command_buffer(self.cmd, &Default::default())?;
+            if profile {
+                ensure!(
+                    self.gpu.timestamp_bits > 0,
+                    "device lacks timestamp support"
+                );
+                if self.query == vk::QueryPool::null() {
+                    self.query = d.create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(2 * SETS),
+                        None,
+                    )?;
+                }
+                d.cmd_reset_query_pool(self.cmd, self.query, 0, 2 * SETS);
+            }
+        }
+        self.barrier();
+        Ok(())
+    }
+    fn barrier(&self) {
+        let stage = Stage::TRANSFER | Stage::COMPUTE_SHADER;
+        let write = Access::SHADER_WRITE | Access::TRANSFER_WRITE;
+        let read = Access::SHADER_READ | Access::TRANSFER_READ;
+        // SAFETY: recording on a compute queue; covers RAW, WAR and WAW
+        // dependencies for all intermediate and readback transfers.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                self.cmd,
+                stage,
+                stage,
+                Default::default(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(write)
+                    .dst_access_mask(read | write)],
+                &[],
+                &[],
+            );
+        }
+    }
+    pub fn clear(&self, b: Buf) {
+        // SAFETY: buffers are 4-byte aligned and support transfer destination.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_fill_buffer(self.cmd, b.handle, 0, b.size, 0);
+        }
+        self.barrier();
+    }
+    pub fn copy(&self, src: Buf, dst: Buf, offset: u64, size: u64) {
+        assert!(size <= src.size && offset + size <= dst.size);
+        // SAFETY: distinct buffers with valid transfer usage and bounds.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer(
+                self.cmd,
+                src.handle,
+                dst.handle,
+                &[vk::BufferCopy::default().dst_offset(offset).size(size)],
+            );
+        }
+        self.barrier();
+    }
+    pub fn finish(&self) -> Result<()> {
+        // SAFETY: called once per recording begun by begin().
+        unsafe {
+            self.gpu.device.end_command_buffer(self.cmd)?;
+        }
+        Ok(())
+    }
+    pub fn submit(&self) -> Result<()> {
+        let d = &self.gpu.device;
+        let guard = self
+            .gpu
+            .submit_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("queue lock poisoned"))?;
+        // SAFETY: externally synchronized queue; the private fence is reset
+        // only after previous completion. The recording outlives execution.
+        unsafe {
+            d.reset_fences(&[self.fence])?;
+            d.queue_submit(
+                self.gpu.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
+                self.fence,
+            )?;
+            drop(guard);
+            if let Err(e) = d.wait_for_fences(&[self.fence], true, u64::MAX) {
+                let _guard = self
+                    .gpu
+                    .submit_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = d.queue_wait_idle(self.gpu.queue);
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+    pub fn timings(&self) -> Result<BTreeMap<&'static str, f64>> {
+        let mut values = vec![0u64; self.labels.len() * 2];
+        // SAFETY: only recorded and completed timestamp slots are requested.
+        unsafe {
+            self.gpu.device.get_query_pool_results(
+                self.query,
+                0,
+                &mut values,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )?;
+        }
+        let mut times = BTreeMap::new();
+        let mask = u64::MAX >> (64 - self.gpu.timestamp_bits);
+        for (name, p) in self.labels.iter().zip(values.chunks_exact(2)) {
+            *times.entry(*name).or_default() += (p[1].wrapping_sub(p[0]) & mask) as f64
+                * self.gpu.properties.limits.timestamp_period as f64
+                / 1e6;
+        }
+        Ok(times)
+    }
+    fn pipeline(&mut self, key: Key, code: &[u8]) -> Result<vk::Pipeline> {
+        if let Some(p) = self.pipelines.get(&key) {
+            return Ok(*p);
+        }
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
+        let d = &self.gpu.device;
+        let maps = [0, 1, 2].map(|i| vk::SpecializationMapEntry {
+            constant_id: i,
+            offset: i * 4,
+            size: 4,
+        });
+        let spec = vk::SpecializationInfo::default()
+            .map_entries(&maps)
+            .data(bytemuck::cast_slice(&key.1));
+        // SAFETY: embedded SPIR-V is validated offline; specialization data,
+        // entry point and module remain live through pipeline creation.
+        unsafe {
+            let module =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            if key.1[0] != 0 {
+                stage = stage.specialization_info(&spec);
+            }
+            let result = d.create_compute_pipelines(
+                self.cache,
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(self.layout)],
+                None,
+            );
+            d.destroy_shader_module(module, None);
+            let p = result
+                .map_err(|(partial, e)| {
+                    for p in partial {
+                        d.destroy_pipeline(p, None);
+                    }
+                    e
+                })
+                .with_context(|| format!("pipeline {}", key.0))?[0];
+            self.pipelines.insert(key, p);
+            Ok(p)
+        }
+    }
+    pub fn dispatch(
+        &mut self,
+        label: &'static str,
+        shader: (&'static str, &[u8]),
+        specialize: [u32; 3],
+        params: [u32; 3],
+        grid: [u32; 3],
+        buffers: &[Buf],
+    ) -> Result<()> {
+        let pipeline = self.pipeline((shader.0, specialize), shader.1)?;
+        let d = &self.gpu.device;
+        ensure!(
+            self.labels.len() < SETS as usize && buffers.len() <= BINDINGS as usize,
+            "dispatch plan overflow"
+        );
+        let limits = self.gpu.properties.limits;
+        ensure!(
+            buffers
+                .iter()
+                .all(|b| b.size <= limits.max_storage_buffer_range as u64),
+            "storage range too large"
+        );
+        let infos: Vec<_> = buffers
+            .iter()
+            .map(|b| {
+                vk::DescriptorBufferInfo::default()
+                    .buffer(b.handle)
+                    .range(b.size)
+            })
+            .collect();
+        // SAFETY: the descriptor layout matches all statically used bindings;
+        // all bound allocations stay resident until the recording is retired.
+        unsafe {
+            let set = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.descriptors)
+                    .set_layouts(&[self.set_layout]),
+            )?[0];
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(b))
+                })
+                .collect();
+            d.update_descriptor_sets(&writes, &[]);
+            let bind = vk::PipelineBindPoint::COMPUTE;
+            d.cmd_bind_pipeline(self.cmd, bind, pipeline);
+            d.cmd_bind_descriptor_sets(self.cmd, bind, self.layout, 0, &[set], &[]);
+            d.cmd_push_constants(
+                self.cmd,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::cast_slice(&params),
+            );
+            let q = self.labels.len() as u32 * 2;
+            if self.profile {
+                d.cmd_write_timestamp(self.cmd, Stage::TOP_OF_PIPE, self.query, q);
+            }
+            d.cmd_dispatch(self.cmd, grid[0], grid[1], grid[2]);
+            if self.profile {
+                d.cmd_write_timestamp(self.cmd, Stage::BOTTOM_OF_PIPE, self.query, q + 1);
+            }
+        }
+        self.labels.push(label);
+        self.barrier();
+        Ok(())
+    }
+}

@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+RO(0,vec4,x); RO(1,vec4,w); RO(2,vec4,b); RW(3,V,y);
+layout(local_size_x=128) in;
+shared float sums[128];
+float reduce(float v) {
+    sums[lane]=v;
+    barrier();
+    for(uint i=64;i>0;i>>=1){
+        if(lane<i) sums[lane]+=sums[lane+i];
+        barrier();
+    }
+    float result=sums[0];
+    barrier();
+    return result;
+}
+void main(){
+    uint base=g.x*width;
+    float sum=0;
+    for(uint i=lane;i<width;i+=128) sum+=dot(x[base+i],vec4(1));
+    float mean=reduce(sum)/float(width*4);
+    float ss=0;
+    for(uint i=lane;i<width;i+=128){
+        vec4 d=x[base+i]-mean;
+        ss+=dot(d,d);
+    }
+    float inv=inversesqrt(reduce(ss)/float(width*4)+1e-5);
+    for(uint i=lane;i<width;i+=128) y[base+i]=V((x[base+i]-mean)*inv*w[i]+b[i]);
+}

@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+#undef id
+layout(constant_id=0) const uint K=128;
+layout(constant_id=1) const uint N=128;
+layout(constant_id=2) const uint mode=0;
+#ifdef DOT
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions=["SPV_KHR_integer_dot_product"],capabilities=[6019,6018],id=4450)
+int sdot(uint a,uint b,spirv_literal int fmt);
+RO(0,uint,a); RO(1,uvec4,b); RO(4,float,rows); RO(5,vec4,cols);
+#define A ivec4
+#else
+RO(0,V,a); RO(1,V,b);
+#define A V
+#endif
+RO(2,V,bias); RW(3,V,y);
+layout(local_size_x=16) in;
+void main(){
+    uint base=gl_GlobalInvocationID.y*ROWS;
+    uint pos=min(base+gl_SubgroupInvocationID%ROWS,t-1)*K;
+    uint col=min(gl_GlobalInvocationID.x,N-1);
+    A acc[ROWS], other[ROWS];
+    unroll_for(uint j=0;j<ROWS;j++){acc[j]=A(0);other[j]=A(0);}
+    for(uint h=0;h<K;h+=4){
+        unroll_for(uint u=0;u<4;u++){
+#ifdef DOT
+            uint z=a[pos+h+u];
+            uvec4 w=b[(h+u)*N+col];
+            unroll_for(int j=0;j<ROWS;j++){
+                uint x=subgroupBroadcast(z,j);
+                acc[j]+=ivec4(sdot(x,w.x,0),sdot(x,w.y,0),sdot(x,w.z,0),sdot(x,w.w,0));
+            }
+#else
+            uvec2 z=floatBitsToUint(vec2(0));
+            V src=a[pos+h+u];
+            z=uvec2(packHalf2x16(vec2(src.xy)),packHalf2x16(vec2(src.zw)));
+            unroll_for(int j=0;j<ROWS;j++){
+                uvec2 v=subgroupBroadcast(z,j);
+                V x=V(unpackHalf2x16(v.x),unpackHalf2x16(v.y));
+                unroll_for(uint p=0;p<4;p++){
+                    V w=b[(4*(h+u)+p)*N+col];
+                    if(mode==1 && u%2==1) other[j]=fma(V(x[p]),w,other[j]);
+                    else acc[j]=fma(V(x[p]),w,acc[j]);
+                }
+            }
+#endif
+        }
+    }
+    if(gl_GlobalInvocationID.x>=N) return;
+    unroll_for(uint j=0;j<ROWS;j++) if(base+j<t){
+#ifdef DOT
+        vec4 v=vec4(acc[j])*rows[base+j]*cols[col]+vec4(bias[col]);
+#else
+        vec4 v=vec4(acc[j])+vec4(other[j])+vec4(bias[col]);
+#endif
+        y[(base+j)*N+col]=V(mode==1?max(v,vec4(0)):v);
+    }
+}
+

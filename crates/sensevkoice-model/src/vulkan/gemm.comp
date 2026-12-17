@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// K and N in units of 4 scalars. One lane computes ROWS x 4.
+// 64 columns by 16 rows, or 8 rows for narrow NVIDIA projections.
+layout(constant_id=0) const uint K=128;
+layout(constant_id=1) const uint N=128;
+layout(constant_id=2) const uint mode=0; // 1: ReLU, 2: round then add to residual
+RO(0,V,a); RO(1,V,b); RO(2,V,bias); RW(3,V,y); RW(4,vec4,res);
+layout(local_size_x=16,local_size_y=4) in;
+#define STEP (16/ROWS)
+shared vec4 left[128], right[128*STEP];
+void stage(uint slot,uint h,uint ai,uint bj){
+    left[slot*64+lane]=vec4(a[ai+h]);
+    unroll_for(uint u=0;u<STEP;u++)
+        right[(slot*STEP+u)*64+lane]=vec4(b[bj+(h+u)*4*N]);
+}
+void main(){
+    uint x=gl_LocalInvocationID.x, r=gl_LocalInvocationID.y;
+    uint ai=min(g.y*4*ROWS+lane/STEP,t-1)*K+lane%STEP;
+    uint bj=r*N+min(id.x,N-1);
+    vec4 acc[ROWS];
+    unroll_for(uint j=0;j<ROWS;j++) acc[j]=vec4(0);
+    stage(0,0,ai,bj);
+    for(uint h=0;h<K;h+=STEP){
+        uint slot=(h/STEP)%2;
+        barrier();
+        if(h+STEP<K) stage(1-slot,h+STEP,ai,bj);
+        unroll_for(uint u=0;u<STEP;u++){
+            unroll_for(uint p=0;p<4;p++){
+                vec4 w=right[(slot*STEP+u)*64+p*16+x];
+                unroll_for(uint j=0;j<ROWS;j++){
+                    vec4 src=left[slot*64+r*16+j*STEP+u];
+                    acc[j]=fma(vec4(src[p]),w,acc[j]);
+                }
+            }
+        }
+    }
+    if(id.x>=N) return;
+    unroll_for(uint j=0;j<ROWS;j++){
+        uint row=id.y*ROWS+j;
+        if(row<t){
+            vec4 v=acc[j]+vec4(bias[id.x]);
+            uint dst=row*N+id.x;
+            if(mode==2) res[dst]+=vec4(V(v));
+            else y[dst]=V(mode==1?max(v,vec4(0)):v);
+        }
+    }
+}

@@ -1,0 +1,625 @@
+//! Resident SANM path. Keep the command buffer executable between utterances
+//! of the same shape. Only the prepared features and frame IDs cross the bus.
+use super::*;
+use half::{f16, slice::HalfFloatSliceExt};
+use runtime::{Buf, Runtime};
+use std::{collections::BTreeMap, sync::Mutex};
+mod runtime;
+
+macro_rules! spv {
+    ($s:literal) => {
+        ($s, &include_bytes!(concat!("spv/", $s, ".spv"))[..])
+    };
+    ($s:literal,$h:expr) => {
+        if $h {
+            (
+                concat!($s, "16"),
+                &include_bytes!(concat!("spv/", $s, "16.spv"))[..],
+            )
+        } else {
+            (
+                concat!($s, "32"),
+                &include_bytes!(concat!("spv/", $s, "32.spv"))[..],
+            )
+        }
+    };
+}
+
+type Pair = [Buf; 2];
+struct Projection {
+    w: Buf,
+    b: Buf,
+    scale: Option<Buf>,
+    k: u32,
+    n: u32,
+    h: bool,
+}
+struct Block {
+    first: Pair,
+    qkv: Projection,
+    out: Projection,
+    taps: Buf,
+    second: Pair,
+    up: Projection,
+    down: Projection,
+}
+struct Plan {
+    t: u32,
+    input: Buf,
+    output: Buf,
+    captures: Vec<(String, Buf, bool)>,
+}
+struct State {
+    rt: Runtime,
+    resident: usize,
+    plan: Option<Plan>,
+}
+pub(super) struct Encoder {
+    state: Mutex<State>,
+    layers: Vec<Block>,
+    after: Pair,
+    tp: Pair,
+    ctc: Projection,
+    pub(super) subgroup: bool,
+    pub(super) int8: bool,
+}
+fn param(r: &Reader, name: &str, shape: &[usize], h: bool) -> Result<Vec<u8>> {
+    let (mut raw, ty) = r.raw(name, shape)?;
+    if h && ty == Dtype::F32 {
+        let mut dst = vec![f16::ZERO; raw.len() / 4];
+        dst.convert_from_f32_slice(
+            bytemuck::try_cast_slice(&raw).map_err(|_| anyhow::anyhow!("unaligned checkpoint"))?,
+        );
+        raw = bytemuck::cast_slice(dst.reinterpret_cast()).to_vec();
+    } else {
+        ensure!(h || ty == Dtype::F32, "unexpected half precision {name}");
+    }
+    if shape.last() == Some(&VOCAB) {
+        let size = if h { 2 } else { 4 };
+        let mut padded = vec![0; raw.len() / VOCAB * (VOCAB + 1)];
+        for (src, dst) in raw
+            .chunks_exact(VOCAB * size)
+            .zip(padded.chunks_exact_mut((VOCAB + 1) * size))
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        raw = padded;
+    }
+    Ok(raw)
+}
+fn norm(rt: &mut Runtime, r: &Reader, key: &str, n: usize) -> Result<Pair> {
+    Ok([
+        rt.upload(&param(r, &format!("{key}.weight"), &[n], false)?)?,
+        rt.upload(&param(r, &format!("{key}.bias"), &[n], false)?)?,
+    ])
+}
+fn projection(
+    rt: &mut Runtime,
+    r: &Reader,
+    key: &str,
+    k: usize,
+    n: usize,
+    h: bool,
+    int8: bool,
+) -> Result<Projection> {
+    let raw = param(r, &format!("{key}.weight"), &[k, n], h)?;
+    let b = rt.upload(&param(r, &format!("{key}.bias"), &[n], h)?)?;
+    let n = n.next_multiple_of(4);
+    let (w, scale) = if int8 {
+        let mut scales = vec![1e-12f32; n];
+        let mut tmp = vec![0f32; k * n];
+        let halves: &[u16] =
+            bytemuck::try_cast_slice(&raw).map_err(|_| anyhow::anyhow!("unaligned FP16"))?;
+        use half::slice::HalfBitsSliceExt;
+        halves
+            .reinterpret_cast::<f16>()
+            .convert_to_f32_slice(&mut tmp);
+        for row in tmp.chunks_exact(n) {
+            for (s, x) in scales.iter_mut().zip(row) {
+                *s = s.max(x.abs());
+            }
+        }
+        for s in &mut scales {
+            *s /= 127.;
+        }
+        let mut packed = vec![0u8; k * n];
+        for (group, dst) in tmp.chunks_exact(4 * n).zip(packed.chunks_exact_mut(4 * n)) {
+            for (p, row) in group.chunks_exact(n).enumerate() {
+                for j in 0..n {
+                    dst[j * 4 + p] =
+                        (row[j] / scales[j]).round_ties_even().clamp(-127., 127.) as i8 as u8;
+                }
+            }
+        }
+        (
+            rt.upload(&packed)?,
+            Some(rt.upload(bytemuck::cast_slice(&scales))?),
+        )
+    } else {
+        (rt.upload(&raw)?, None)
+    };
+    Ok(Projection {
+        w,
+        b,
+        scale,
+        k: k as u32,
+        n: n as u32,
+        h,
+    })
+}
+fn intel(g: &Gpu) -> bool {
+    g.precision == Precision::Fp16
+        && g.properties.vendor_id == 0x8086
+        && g.subgroup >= 8
+        && std::env::var_os("SVK_WIDE_ACCUM").is_none()
+}
+impl Encoder {
+    pub(super) fn load(r: &Reader, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
+        let h = gpu.precision == Precision::Fp16;
+        let subgroup = intel(&gpu);
+        ensure!(
+            !int8 || (subgroup && gpu.dot),
+            "INT8 requires Intel FP16 subgroups and Vulkan integer dot products"
+        );
+        let mut rt = Runtime::new(gpu)?;
+        rt.start_upload()?;
+        let mut layers = Vec::with_capacity(70);
+        for i in 0..70 {
+            let p = match i {
+                0 => "encoder.encoders0.0".into(),
+                1..=49 => format!("encoder.encoders.{}", i - 1),
+                _ => format!("encoder.tp_encoders.{}", i - 50),
+            };
+            let k = if i == 0 { 560 } else { 512 };
+            let fp = h && i != 49;
+            let q = int8 && matches!(i,20..=39|41..=49|60..=69);
+            layers.push(Block {
+                first: norm(&mut rt, r, &format!("{p}.norm1"), k)?,
+                qkv: projection(
+                    &mut rt,
+                    r,
+                    &format!("{p}.self_attn.linear_q_k_v"),
+                    k,
+                    1536,
+                    h,
+                    q,
+                )?,
+                out: projection(
+                    &mut rt,
+                    r,
+                    &format!("{p}.self_attn.linear_out"),
+                    512,
+                    512,
+                    h,
+                    q,
+                )?,
+                taps: rt.upload(&param(
+                    r,
+                    &format!("{p}.self_attn.fsmn_block.weight"),
+                    &[11, 512],
+                    h,
+                )?)?,
+                second: norm(&mut rt, r, &format!("{p}.norm2"), 512)?,
+                up: projection(
+                    &mut rt,
+                    r,
+                    &format!("{p}.feed_forward.w_1"),
+                    512,
+                    2048,
+                    fp,
+                    q && fp,
+                )?,
+                down: projection(
+                    &mut rt,
+                    r,
+                    &format!("{p}.feed_forward.w_2"),
+                    2048,
+                    512,
+                    fp,
+                    q && fp,
+                )?,
+            });
+        }
+        let after = norm(&mut rt, r, "encoder.after_norm", 512)?;
+        let tp = norm(&mut rt, r, "encoder.tp_norm", 512)?;
+        let ctc = projection(&mut rt, r, "ctc.ctc_lo", 512, VOCAB, h, int8)?;
+        rt.end_upload()?;
+        let resident = rt.count();
+        Ok(Self {
+            state: Mutex::new(State {
+                rt,
+                resident,
+                plan: None,
+            }),
+            layers,
+            after,
+            tp,
+            ctc,
+            subgroup,
+            int8,
+        })
+    }
+    pub(super) fn bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rt
+            .bytes()
+    }
+    fn record(
+        &self,
+        rt: &mut Runtime,
+        t: u32,
+        trace: bool,
+        logits: bool,
+        profile: bool,
+    ) -> Result<Plan> {
+        rt.begin(profile)?;
+        let h = self.ctc.h;
+        let row = t as u64 * 512 * 4;
+        let input = rt.alloc(t as u64 * 560 * 4, true)?;
+        let x = rt.alloc(row, false)?;
+        let tp = rt.alloc(row, false)?;
+        let normed = rt.alloc(input.size, false)?;
+        let qkv = rt.alloc(if h { 3 * row / 2 } else { 3 * row }, false)?;
+        let scores = rt.alloc(16 * t as u64 * t as u64, false)?;
+        let att = rt.alloc(row, false)?;
+        let context = rt.alloc(row, false)?;
+        let memory = rt.alloc(row, false)?;
+        let wide = rt.alloc(4 * row, false)?;
+        let quant = if self.int8 {
+            Some([rt.alloc(row, false)?, rt.alloc(t as u64 * 4, false)?])
+        } else {
+            None
+        };
+        let params = [t, 0, 0];
+        let grid = [t, 1, 1];
+        let mut captures = vec![];
+        let mut capture = |rt: &mut Runtime, name: String, b: Buf, half: bool| -> Result<()> {
+            if trace {
+                let bytes = if half { row / 2 } else { row };
+                let host = rt.alloc(bytes, true)?;
+                rt.copy(b, host, 0, bytes);
+                captures.push((name, host, half));
+            }
+            Ok(())
+        };
+        let linear = Linear {
+            t,
+            subgroup: self.subgroup,
+            quant,
+        };
+        let warp = rt.gpu.properties.vendor_id == 0x10de && rt.gpu.subgroup == 32;
+        rt.clear(x);
+        for (i, b) in self.layers.iter().enumerate() {
+            if i == 50 {
+                rt.dispatch(
+                    "after_norm",
+                    spv!("norm", false),
+                    [0; 3],
+                    [t, 128, 0],
+                    grid,
+                    &[x, self.after[0], self.after[1], tp],
+                )?;
+            }
+            let dst = if i < 50 { x } else { tp };
+            let src = if i == 0 { input } else { dst };
+            rt.dispatch(
+                "norm1",
+                spv!("norm", h),
+                [0; 3],
+                [t, b.qkv.k / 4, 0],
+                grid,
+                &[src, b.first[0], b.first[1], normed],
+            )?;
+            linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
+            rt.dispatch(
+                "qk",
+                spv!("qk", h),
+                [0; 3],
+                params,
+                [t.div_ceil(16), t.div_ceil(16), 4],
+                &[qkv, scores],
+            )?;
+            rt.dispatch(
+                "softmax_av",
+                if warp { spv!("warp", h) } else { spv!("av", h) },
+                [0; 3],
+                params,
+                [4, t, 1],
+                &[qkv, scores, att],
+            )?;
+            linear.run(rt, "output", att, &b.out, context, None)?;
+            capture(rt, format!("attention{i}"), context, h)?;
+            rt.dispatch(
+                "fsmn",
+                spv!("fsmn", h),
+                [0; 3],
+                params,
+                grid,
+                &[qkv, b.taps, context, dst, memory],
+            )?;
+            capture(rt, format!("fsmn{i}"), memory, false)?;
+            rt.dispatch(
+                "norm2",
+                spv!("norm", b.up.h),
+                [0; 3],
+                [t, 128, 0],
+                grid,
+                &[dst, b.second[0], b.second[1], normed],
+            )?;
+            linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
+            linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+            capture(rt, format!("layer{i}"), dst, false)?;
+        }
+        rt.dispatch(
+            "tp_norm",
+            spv!("norm", h),
+            [0; 3],
+            [t, 128, 0],
+            grid,
+            &[tp, self.tp[0], self.tp[1], normed],
+        )?;
+        capture(rt, "tp_norm".into(), normed, h)?;
+        let y = rt.alloc(t as u64 * 25056 * if h { 2 } else { 4 }, false)?;
+        linear.run(rt, "ctc", normed, &self.ctc, y, None)?;
+        let output = if logits {
+            let host = rt.alloc(y.size, true)?;
+            rt.copy(y, host, 0, y.size);
+            host
+        } else {
+            let ids = rt.alloc(t as u64 * 4, true)?;
+            rt.dispatch("argmax", spv!("top", h), [0; 3], params, grid, &[y, ids])?;
+            ids
+        };
+        rt.finish()?;
+        Ok(Plan {
+            t,
+            input,
+            output,
+            captures,
+        })
+    }
+    pub(super) fn run(
+        &self,
+        input: &[f32],
+        mut trace: Option<&mut Trace<'_>>,
+        logits: bool,
+    ) -> Result<Output> {
+        let t = input.len() / 560;
+        ensure!(
+            (1..=2048).contains(&t) && t * 560 == input.len(),
+            "invalid Vulkan input shape"
+        );
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Vulkan state poisoned"))?;
+        let State { rt, resident, plan } = &mut *state;
+        let t = t as u32;
+        let cache = !logits && trace.is_none();
+        if !cache || plan.as_ref().is_none_or(|p| p.t != t) {
+            *plan = None;
+            rt.truncate(*resident);
+            *plan = Some(self.record(rt, t, trace.is_some(), logits, false)?);
+        }
+        let p = plan.as_mut().context("missing Vulkan plan")?;
+        if !cache {
+            p.t = 0;
+        }
+        rt.write(p.input, 0, bytemuck::cast_slice(input))?;
+        rt.submit()?;
+        if let Some(f) = trace.as_mut() {
+            for (name, b, h) in &p.captures {
+                f(name, &read_float(rt, *b, *h)?)?;
+            }
+        }
+        if logits {
+            let data = read_float(rt, p.output, self.ctc.h)?;
+            let result: Vec<_> = data
+                .chunks_exact(VOCAB + 1)
+                .flat_map(|r| r[..VOCAB].iter().copied())
+                .collect();
+            if let Some(f) = trace {
+                f("logits", &result)?;
+            }
+            Ok(Output::Logits(result))
+        } else {
+            let data = rt.read(p.output, p.output.size as usize)?;
+            let ids: Vec<_> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b) as usize)
+                .collect();
+            ensure!(
+                ids.iter().all(|&id| id < VOCAB),
+                "invalid token or nonfinite logits"
+            );
+            Ok(Output::Ids(ids))
+        }
+    }
+    pub(super) fn measure(&self) -> Result<BTreeMap<&'static str, f64>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Vulkan state poisoned"))?;
+        let State { rt, resident, plan } = &mut *state;
+        let old = plan
+            .take()
+            .filter(|p| p.t > 0)
+            .context("run predict before profiling")?;
+        let input = rt.read(old.input, old.input.size as usize)?;
+        rt.truncate(*resident);
+        let p = self.record(rt, old.t, false, false, true)?;
+        rt.write(p.input, 0, &input)?;
+        rt.submit()?;
+        rt.timings()
+    }
+}
+fn read_float(rt: &Runtime, b: Buf, h: bool) -> Result<Vec<f32>> {
+    let raw = rt.read(b, b.size as usize)?;
+    Ok(if h {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| f16::from_le_bytes(*v).to_f32())
+            .collect()
+    } else {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v))
+            .collect()
+    })
+}
+struct Linear {
+    t: u32,
+    subgroup: bool,
+    quant: Option<Pair>,
+}
+impl Linear {
+    fn run(
+        &self,
+        rt: &mut Runtime,
+        label: &'static str,
+        x: Buf,
+        p: &Projection,
+        y: Buf,
+        residual: Option<Buf>,
+    ) -> Result<()> {
+        let t = self.t;
+        let sg = self.subgroup && p.h && p.n.is_multiple_of(64);
+        let mode = if p.n == 2048 {
+            1
+        } else if residual.is_some() && !sg {
+            2
+        } else {
+            0
+        };
+        let spec = [p.k / 4, p.n / 4, mode];
+        let params = [t, 0, 0];
+        let groups = p.n.div_ceil(64);
+        if let Some(cols) = p.scale {
+            let [words, rows] = self.quant.context("quantization scratch")?;
+            rt.dispatch(
+                "quantize",
+                spv!("quant"),
+                [0; 3],
+                [t, p.k / 4, 0],
+                [t, 1, 1],
+                &[x, words, rows],
+            )?;
+            let narrow = p.n == 512;
+            rt.dispatch(
+                label,
+                if narrow { spv!("dot4") } else { spv!("dot8") },
+                spec,
+                params,
+                [groups, t.div_ceil(if narrow { 4 } else { 8 }), 1],
+                &[words, p.w, p.b, y, rows, cols],
+            )?;
+        } else if sg {
+            rt.dispatch(
+                label,
+                spv!("intel"),
+                spec,
+                params,
+                [groups, t.div_ceil(8), 1],
+                &[x, p.w, p.b, y],
+            )?;
+        } else {
+            let narrow = rt.gpu.properties.vendor_id == 0x10de
+                && p.n == 512
+                && p.k.is_multiple_of(32)
+                && rt.gpu.properties.limits.max_compute_shared_memory_size >= 18432;
+            rt.dispatch(
+                label,
+                if narrow {
+                    spv!("nv", p.h)
+                } else {
+                    spv!("gemm", p.h)
+                },
+                spec,
+                params,
+                [groups, t.div_ceil(if narrow { 8 } else { 16 }), 1],
+                &[x, p.w, p.b, y, residual.unwrap_or(x)],
+            )?;
+        }
+        if let Some(dst) = residual
+            && sg
+        {
+            rt.dispatch(
+                "residual",
+                spv!("add", p.h),
+                [0; 3],
+                params,
+                [t, 1, 1],
+                &[y, dst],
+            )?;
+        }
+        Ok(())
+    }
+}
+/// Time a resident all-ones projection, verifying every output after timing.
+pub fn vulkan_gemm(gpu: Arc<Gpu>, m: usize, k: usize, n: usize, iterations: usize) -> Result<f64> {
+    ensure!(
+        (1..=2048).contains(&m)
+            && matches!(k, 512 | 560 | 2048)
+            && matches!(n, 512 | 1536 | 2048 | 25056)
+            && iterations > 0,
+        "unsupported projection"
+    );
+    let h = gpu.precision == Precision::Fp16;
+    let linear = Linear {
+        t: m as u32,
+        subgroup: intel(&gpu),
+        quant: None,
+    };
+    let mut rt = Runtime::new(gpu)?;
+    rt.start_upload()?;
+    let ones = |len| {
+        if h {
+            bytemuck::cast_slice(&vec![f16::ONE.to_bits(); len]).to_vec()
+        } else {
+            bytemuck::cast_slice(&vec![1f32; len]).to_vec()
+        }
+    };
+    let x = rt.upload(&ones(m * k))?;
+    let w = rt.upload(&ones(k * n))?;
+    let b = rt.upload(&vec![0; n * if h { 2 } else { 4 }])?;
+    rt.end_upload()?;
+    let y = rt.alloc((m * n * if h { 2 } else { 4 }) as u64, false)?;
+    rt.begin(false)?;
+    linear.run(
+        &mut rt,
+        "gemm",
+        x,
+        &Projection {
+            w,
+            b,
+            scale: None,
+            k: k as u32,
+            n: n as u32,
+            h,
+        },
+        y,
+        None,
+    )?;
+    rt.finish()?;
+    let start = std::time::Instant::now();
+    for _ in 0..iterations {
+        rt.submit()?;
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000. / iterations as f64;
+    let host = rt.alloc(y.size, true)?;
+    rt.begin(false)?;
+    rt.copy(y, host, 0, y.size);
+    rt.finish()?;
+    rt.submit()?;
+    ensure!(
+        read_float(&rt, host, h)?.iter().all(|&v| v == k as f32),
+        "incorrect projection"
+    );
+    Ok(ms)
+}
