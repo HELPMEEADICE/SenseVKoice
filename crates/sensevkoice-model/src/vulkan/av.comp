@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#ifdef WARP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+RO(0,V,qkv); RO(1,float,s); RW(2,V,y);
+shared float p[2048];
+#ifdef WARP
+layout(local_size_x=32) in;
+#else
+layout(local_size_x=128) in;
+shared float temp[128];
+float reduce(float v,bool peak){
+    temp[lane]=v;
+    barrier();
+    for(uint i=64;i>0;i>>=1){
+        if(lane<i) temp[lane]=peak ? max(temp[lane],temp[lane+i]) : temp[lane]+temp[lane+i];
+        barrier();
+    }
+    float a=temp[0];
+    barrier();
+    return a;
+}
+#endif
+void main(){
+    uint base=(g.x*t+g.y)*t;
+    float peak=-3.402823e38;
+    for(uint i=lane;i<t;i+=gl_WorkGroupSize.x) peak=max(peak,s[base+i]);
+#ifdef WARP
+    peak=subgroupMax(peak);
+#else
+    peak=reduce(peak,true);
+#endif
+    vec4 sums=vec4(0);
+    for(uint i=lane;i<t;i+=gl_WorkGroupSize.x){
+        float e=exp(s[base+i]-peak);
+        p[i]=e;
+        sums[(i/gl_WorkGroupSize.x)%4]+=e;
+    }
+    vec2 pair=sums.xy+sums.zw;
+    float den=pair.x+pair.y;
+#ifdef WARP
+    for(uint i=16;i>0;i>>=1) den+=subgroupShuffleXor(den,i);
+#else
+    den=reduce(den,false);
+#endif
+    for(uint i=lane;i<t;i+=gl_WorkGroupSize.x) p[i]/=den;
+    barrier();
+    if(lane>=32) return;
+    uint c=g.x*32+lane;
+    vec4 a=vec4(0);
+    for(uint i=0;i<t;i+=8){
+        unroll_for(uint j=0;j<8;j++)
+            if(i+j<t) a=fma(vec4(qkv[(i+j)*384+256+c]),vec4(p[i+j]),a);
+    }
+    y[g.y*128+c]=V(a);
+}

@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+RO(0,V,a); RW(1,vec4,b);
+layout(local_size_x=128) in;
+void main(){ b[id.x]+=vec4(a[id.x]); }

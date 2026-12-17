@@ -1,0 +1,14 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+RO(0,V,qkv); RO(1,V,taps); RO(2,V,context); RW(3,vec4,x); RW(4,vec4,memory);
+layout(local_size_x=128) in;
+void main(){
+    vec4 a=vec4(qkv[g.x*384+256+lane]);
+    unroll_for(uint i=0;i<11;i++){
+        uint r=g.x+i-5;
+        if(r<t) a=fma(vec4(qkv[r*384+256+lane]),vec4(taps[i*128+lane]),a);
+    }
+    memory[id.x]=a;
+    x[id.x]+=vec4(context[id.x])+a;
+}

@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+RO(0,V,qkv); RW(1,float,s);
+layout(local_size_x=16,local_size_y=8) in;
+// One invocation handles two queries. Fit in the minimum 16 KiB shared memory.
+shared V q[16*32], k[16*32];
+void main(){
+    uint base=lane/32, ch=lane%32;
+    unroll_for(uint i=0;i<16;i+=4){
+        uint r=base+i;
+        q[r*32+ch]=qkv[min(g.y*16+r,t-1)*384+g.z*32+ch];
+        k[r*32+ch]=qkv[min(g.x*16+r,t-1)*384+128+g.z*32+ch];
+    }
+    barrier();
+    if(id.x>=t) return;
+    vec4 a=vec4(0), b=vec4(0);
+    uint j=gl_LocalInvocationID.y*32;
+    unroll_for(uint i=0;i<32;i++){
+        vec4 v=vec4(k[gl_LocalInvocationID.x*32+i]);
+        a=fma(vec4(q[j+i]),v,a);
+        b=fma(vec4(q[j+256+i]),v,b);
+    }
+    uint y=g.y*16+gl_LocalInvocationID.y;
+    uint p=(g.z*t+y)*t+id.x;
+    if(y<t) s[p]=dot(a,vec4(.088388347648));
+    if(y+8<t) s[p+8*t]=dot(b,vec4(.088388347648));
+}
