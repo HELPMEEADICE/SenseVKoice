@@ -621,6 +621,12 @@ impl Linear {
         let spec = [p.k / 4, p.n / 4, mode];
         let params = [t, 0, 0];
         let groups = p.n.div_ceil(64);
+        // intel.comp swaps the grid axes for the vocabulary projection.
+        let subgroup_grid = if p.n > 2048 {
+            [t.div_ceil(8), groups, 1]
+        } else {
+            [groups, t.div_ceil(8), 1]
+        };
         if let Some(cols) = p.scale {
             let [words, rows] = self.quant.context("quantization scratch")?;
             rt.dispatch(
@@ -631,16 +637,19 @@ impl Linear {
                 [t, 1, 1],
                 &[x, words, rows],
             )?;
-            let narrow = p.n == 512;
+            // A four-row tile exposes more parallel work for a small
+            // number of 512-channel outputs. Longer inputs reuse each
+            // packed weight across eight rows.
+            let narrow = p.n == 512 && t <= 48;
             rt.dispatch(
                 label,
                 if narrow { spv!("dot4") } else { spv!("dot8") },
                 spec,
                 params,
-                if p.n > 2048 {
-                    [t.div_ceil(8), groups, 1]
+                if narrow {
+                    [groups, t.div_ceil(4), 1]
                 } else {
-                    [groups, t.div_ceil(if narrow { 4 } else { 8 }), 1]
+                    subgroup_grid
                 },
                 &[words, p.w, p.b, y, rows, cols],
             )?;
@@ -662,11 +671,7 @@ impl Linear {
                 },
                 spec,
                 params,
-                if p.n > 2048 {
-                    [t.div_ceil(8), groups, 1]
-                } else {
-                    [groups, t.div_ceil(8), 1]
-                },
+                subgroup_grid,
                 &[x, p.w, p.b, y],
             )?;
         } else {
