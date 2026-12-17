@@ -118,12 +118,32 @@ impl Frontend {
     fn fbank_block(&self, pcm: &[f32], out: &mut [f32]) {
         let mut fft = [Complex32::default(); FFT];
         let mut scratch = vec![Complex32::default(); self.fft.get_inplace_scratch_len()];
-        for (frame, bins) in pcm
+        let mut sums = [0f32; 8];
+        for (index, (frame, bins)) in pcm
             .windows(WINDOW)
             .step_by(160)
             .zip(out.chunks_exact_mut(BINS))
+            .enumerate()
         {
-            let mean = frame.iter().sum::<f32>() / WINDOW as f32;
+            // Overlap independent additions while preserving the original
+            // sample order within each frame. Handle partial groups serially.
+            const SPAN: usize = WINDOW + 7 * 160;
+            let start = index / 8 * 8 * 160;
+            let sum = if pcm.len() - start >= SPAN {
+                if index % 8 == 0 {
+                    let input = &pcm[start..][..SPAN];
+                    sums.fill(0.);
+                    for i in 0..WINDOW {
+                        for j in 0..8 {
+                            sums[j] += input[j * 160 + i];
+                        }
+                    }
+                }
+                sums[index % 8]
+            } else {
+                frame.iter().sum::<f32>()
+            };
+            let mean = sum / WINDOW as f32;
             let mut last = (frame[0] - mean) * 32768.;
             for (i, x) in frame.iter().enumerate() {
                 let sample = (x - mean) * 32768.;
@@ -172,6 +192,24 @@ pub fn padded(features: &Features, frames: usize) -> Result<(Vec<f32>, Vec<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grouped_frames_match_individual_frames() {
+        let f = Frontend::new(vec![0.; DIM], vec![1.; DIM]);
+        let pcm: Vec<_> = (0..WINDOW + 18 * 160)
+            .map(|i| ((i * 17 % 251) as f32 - 125.) / 127.)
+            .collect();
+        let mut grouped = vec![0.; 19 * BINS];
+        f.fbank_block(&pcm, &mut grouped);
+        for (frame, actual) in pcm
+            .windows(WINDOW)
+            .step_by(160)
+            .zip(grouped.chunks_exact(BINS))
+        {
+            let mut expected = [0.; BINS];
+            f.fbank_block(frame, &mut expected);
+            assert_eq!(actual, expected);
+        }
+    }
     #[test]
     fn parallel_frames_match_serial() -> Result<()> {
         let f = Frontend::new(vec![0.; DIM], vec![1.; DIM]);
