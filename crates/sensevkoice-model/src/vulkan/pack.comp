@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Quantize staged FP16 weights directly to resident 64-channel panels.
+// Push constants: K scalars, N/4, staging offset in f16vec4 units.
+RO(0,V,x); RW(1,uvec4,words); RW(2,vec4,scales);
+layout(local_size_x=64) in;
+void main(){
+    uint j=id.x;
+    if(j>=width) return;
+    vec4 peak=vec4(1e-12);
+    for(uint i=0;i<t;i++) peak=max(peak,abs(vec4(x[flags+i*width+j])));
+    vec4 scale=peak/127.;
+    scales[j]=scale;
+    for(uint i=0;i<t;i+=4){
+        uvec4 bits=uvec4(0);
+        unroll_for(uint p=0;p<4;p++){
+            vec4 v=vec4(x[flags+(i+p)*width+j])/scale;
+            bits|=(uvec4(ivec4(roundEven(clamp(v,-127.,127.))))&255u)<<(p*8);
+        }
+        uint idx=width%16==0 ? j/16*(t*4)+i*4+j%16 : i/4*width+j;
+        words[idx]=bits;
+    }
+}

@@ -230,7 +230,7 @@ impl Runtime {
         }
         Ok(data)
     }
-    pub fn upload(&mut self, data: &[u8]) -> Result<Buf> {
+    pub fn stage(&mut self, data: &[u8]) -> Result<(Buf, u64)> {
         let size = data.len() as u64;
         let stage = self.stage.context("staging not initialized")?;
         if self.used + size > stage.size {
@@ -240,6 +240,13 @@ impl Runtime {
             self.used = 0;
         }
         self.write(stage, self.used, data)?;
+        let offset = self.used;
+        self.used += size;
+        Ok((stage, offset))
+    }
+    pub fn upload(&mut self, data: &[u8]) -> Result<Buf> {
+        let size = data.len() as u64;
+        let (stage, offset) = self.stage(data)?;
         let dst = self.alloc(size, false)?;
         // SAFETY: both buffers are live; the write checked source bounds.
         unsafe {
@@ -247,10 +254,10 @@ impl Runtime {
                 self.cmd,
                 stage.handle,
                 dst.handle,
-                &[vk::BufferCopy::default().src_offset(self.used).size(size)],
+                &[vk::BufferCopy::default().src_offset(offset).size(size)],
             );
         }
-        self.used += size;
+
         Ok(dst)
     }
     pub fn start_upload(&mut self) -> Result<()> {

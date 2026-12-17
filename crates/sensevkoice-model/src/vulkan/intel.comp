@@ -32,7 +32,7 @@ void main(){
         unroll_for(uint u=0;u<4;u++){
 #ifdef DOT
             uint z=a[pos+h+u];
-            uvec4 w=b[(h+u)*N+col];
+            uvec4 w=b[N%16==0?col/16*(K*16)+(h+u)*16+col%16:(h+u)*N+col];
             unroll_for(int j=0;j<ROWS;j++){
                 uint x=subgroupBroadcast(z,j);
                 acc[j]+=ivec4(sdot(x,w.x,0),sdot(x,w.y,0),sdot(x,w.z,0),sdot(x,w.w,0));
