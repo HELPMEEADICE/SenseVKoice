@@ -703,3 +703,6 @@ pub fn vulkan_gemm(gpu: Arc<Gpu>, m: usize, k: usize, n: usize, iterations: usiz
     );
     Ok(ms)
 }
+
+#[cfg(test)]
+mod tests;
