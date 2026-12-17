@@ -8,7 +8,7 @@ Offline SenseVoice Small inference in Rust. VK stands for Vulkan. A recognizer k
 
 The JSON field `encoder` is `native` for CPU and `spirv` for Vulkan. With `resident: true`, prediction reads back only frame IDs. Intel FP16 subgroup projections can use half accumulation. Set `SVK_WIDE_ACCUM=1` before creating the recognizer for wider accumulation. See [architecture and shader development](docs/ARCHITECTURE.md).
 
-After converting the checkpoint, optionally run `python tools/pack/pack.py models/sensevoice-small` for faster mixed-precision loading. Keep the FP32 file for CPU fallback and regenerate the packed copy when replacing weights. See [packing and hashes](docs/performance/NVIDIA.md).
+The default download includes packed weights for faster mixed-precision loading. Keep the FP32 file for CPU fallback. If you replace the weights yourself, remove the old packed copy and regenerate it with `python tools/pack/pack.py models/sensevoice-small`. See [packing and hashes](docs/performance/NVIDIA.md).
 
 ## Build and prepare weights
 
@@ -18,12 +18,19 @@ Use recent stable Rust with a native linker. A Vulkan driver is needed for GPU e
 cargo build --release --locked
 ```
 
-Review the [upstream model license](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE). In a separate Python 3.11+ conversion environment with curl available, run the following once. The sample is optional. The downloader checks the SHA-256 of each pinned upstream file and preserves mismatched existing files.
+Review the [upstream model license](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE). Use Python 3.11+ to download the ready-to-run model from [ModelScope](https://www.modelscope.cn/models/HELPMEEADICE/SenseVoiceSmall-SenseVKoice-Safetensors). The default download includes FP32 and mixed FP16 weights, the vocabulary and normalization parameters (about 1.41 GB total). It needs only the Python standard library and requires no manual conversion.
 
 ```sh
-python -m pip install torch numpy sentencepiece safetensors soundfile
+python tools/download.py
+```
+
+The script pins the model revision and checks SHA-256 hashes. It skips verified files and stops without overwriting mismatched files. For manual conversion, `python tools/download.py --original` fetches the original inputs from Hugging Face.
+
+To try the Chinese sample below, download it from Hugging Face and generate a WAV file. Skip this step if you have your own WAV.
+
+```sh
+python -m pip install soundfile numpy
 python tools/download.py --sample
-python tools/convert/convert.py models/sensevoice-small
 ```
 
 To deploy offline, copy the executable and three files from models/sensevoice-small into the destination model directory. The files are model.safetensors, am.mvn and tokens.txt. Pass --model-dir to override the default. Use PCM16 or float32 WAV, with channels averaged before recognition.

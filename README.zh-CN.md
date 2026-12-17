@@ -4,18 +4,25 @@ VK 代表 Vulkan。SenseVKoice 使用原生 Rust 在本地运行 SenseVoice Smal
 
 ## 首次使用
 
-准备 Rust stable、原生链接器和对应显卡的 Vulkan 驱动。Windows 本机实测使用 MSYS2 UCRT64。以下命令从仓库根目录执行。模型转换使用独立的 Python 3.11+ 环境和 curl。请先阅读 [FunASR 模型许可](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)。
+准备 Rust stable、原生链接器和对应显卡的 Vulkan 驱动。Windows 本机实测使用 MSYS2 UCRT64。以下命令从仓库根目录执行。下载脚本需要 Python 3.11+。请先阅读 [FunASR 模型许可](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)。
 
 ```powershell
 cargo build --release --locked
-python -m pip install torch numpy sentencepiece safetensors soundfile
+python tools/download.py
+```
+
+默认从 [ModelScope](https://www.modelscope.cn/models/HELPMEEADICE/SenseVoiceSmall-SenseVKoice-Safetensors) 下载 FP32、混合 FP16 权重、词表和归一化参数（共约 1.41 GB），可直接用于推理，无需安装 PyTorch 或手动转换。脚本固定模型版本并校验 SHA-256，已有文件校验通过则跳过，不匹配则停止并保留原文件。需要自行转换时，可用 `python tools/download.py --original` 从 Hugging Face 下载原始文件。
+
+使用自己的 WAV 文件时，可直接运行下方的 `test.wav` 示例。如需中文示例音频，运行以下命令从 Hugging Face 下载并生成 WAV。
+
+```powershell
+python -m pip install soundfile numpy
 python tools/download.py --sample
-python tools/convert/convert.py models/sensevoice-small
 .\target\release\sensevkoice.exe devices
 .\target\release\sensevkoice.exe transcribe models/sensevoice-small/zh.wav --json
 ```
 
-下载脚本固定版本并检查 SHA-256。离线部署只需可执行程序以及模型目录中的 model.safetensors、tokens.txt 和 am.mvn。可用 --model-dir 指定目录。Linux 下使用 target/release/sensevkoice。
+离线部署只需可执行程序以及模型目录中的 model.safetensors、tokens.txt 和 am.mvn。可用 --model-dir 指定目录。Linux 下使用 target/release/sensevkoice。
 
 ```powershell
 .\target\release\sensevkoice.exe info
@@ -50,7 +57,7 @@ Rust 中用 `let mut stream = recognizer.stream(800)?;` 创建会话，按任意
 ## Vulkan 加速
 
 识别 JSON 中的 `encoder` 字段显示 `spirv`（Vulkan）或 `native`（CPU）。
-
+默认下载的混合精度权重可加快 FP16 加载。请保留 FP32 文件供 CPU 回退。仅在自行更换权重时，才需要删除旧的混合精度文件并用 `python tools/pack/pack.py models/sensevoice-small` 重新生成。
 
 普通构建无需安装着色器编译器。修改 GLSL 后，请按[架构与开发说明](docs/ARCHITECTURE.md)重新生成并验证 SPIR-V。
 
