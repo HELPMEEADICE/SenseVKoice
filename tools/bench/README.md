@@ -36,3 +36,5 @@ python -X utf8 tests/multilingual.py --device NVIDIA --verify
 ```
 
 The check requires a complete alternating run with matching recognition and a nearest-rank end-to-end P95 strictly below 20 ms in **every** candidate process. Pooled percentiles are descriptive. Pass matching `--pairs` and `--iterations` to both scripts if changing the run length. Loading, first inference and warmup are excluded. The multilingual check compares the release CLI's GPU outputs against CPU on five examples in two language modes. Agreement does not establish corpus error rates.
+
+For longer runs, add `--window 200` to check every consecutive 200 requests within each process. A single candidate window with P95 at or above 20 ms fails the check. Add `--sustained path/to/benchmark.json` to also check a separate candidate CLI run with the same input, device, thread count and warmup. That run is reported separately from the paired percentiles. Run `python tools/bench/test_check_nv5.py` for the offline gate tests.
