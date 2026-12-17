@@ -1,0 +1,25 @@
+diff --git a/crates/sensevkoice-model/examples/compare.rs b/crates/sensevkoice-model/examples/compare.rs
+index d40c5fd..c398130 100644
+--- a/crates/sensevkoice-model/examples/compare.rs
++++ b/crates/sensevkoice-model/examples/compare.rs
+@@ -72,2 +72,7 @@ fn main() -> Result<()> {
+         let actual = t.clone().try_into_vec_as::<f32>()?;
++        if let Some(dir) = std::env::var_os("SVK_DUMP") {
++            let dir = Path::new(&dir);
++            fs::create_dir_all(dir)?;
++            fs::write(dir.join(format!("{name}.f32")), actual.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())?;
++        }
+         let reference = read(&Path::new(&args[3]).join(format!("{name}.f32")))?;
+diff --git a/crates/sensevkoice-model/src/lib.rs b/crates/sensevkoice-model/src/lib.rs
+index 0f3aaf4..8e44f7b 100644
+--- a/crates/sensevkoice-model/src/lib.rs
++++ b/crates/sensevkoice-model/src/lib.rs
+@@ -489,3 +489,7 @@ impl Model {
+         }
+-        let h = self.tp.apply(x).cast(self.dtype);
++        let h = self.tp.apply(x);
++        if let Some(f) = trace.as_mut() {
++            f("tp_norm", &h)?;
++        }
++        let h = h.cast(self.dtype);
+         mark("tp_norm_cast")?;
