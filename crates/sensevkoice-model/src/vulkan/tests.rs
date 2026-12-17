@@ -1,5 +1,5 @@
-//! Model-independent hardware tests. Set SVK_TEST_GPU to a Vulkan index
-//! and run cargo test -p sensevkoice-model --release vulkan:: -- --ignored.
+//! Hardware tests. See README.md for the GPU, checkpoint and CMVN variables.
+//! Run cargo test -p sensevkoice-model --release vulkan:: -- --ignored.
 use super::*;
 use sensevkoice_core::Device;
 
