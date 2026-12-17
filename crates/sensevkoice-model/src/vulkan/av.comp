@@ -51,9 +51,21 @@ void main(){
     if(lane>=32) return;
     uint c=g.x*32+lane;
     vec4 a=vec4(0);
+#ifdef WARP
+    // Load a full tile before starting the dependent FMA chain.
+    uint offset=0;
+    for(;offset+8<=t;offset+=8){
+        V v[8];
+        unroll_for(uint j=0;j<8;j++) v[j]=qkv[(offset+j)*384+256+c];
+        unroll_for(uint j=0;j<8;j++) a=fma(vec4(v[j]),vec4(p[offset+j]),a);
+    }
+    unroll_for(uint j=0;j<7;j++)
+        if(offset+j<t) a=fma(vec4(qkv[(offset+j)*384+256+c]),vec4(p[offset+j]),a);
+#else
     for(uint i=0;i<t;i+=8){
         unroll_for(uint j=0;j<8;j++)
             if(i+j<t) a=fma(vec4(qkv[(i+j)*384+256+c]),vec4(p[i+j]),a);
     }
+#endif
     y[g.y*128+c]=V(a);
 }

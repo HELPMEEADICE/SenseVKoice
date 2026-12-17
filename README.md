@@ -2,11 +2,11 @@
 
 [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Accuracy](docs/ACCURACY.md) · [Benchmarks](docs/BENCHMARK.md)
 
-Offline SenseVoice Small inference in Rust. VK stands for Vulkan. One Burn model runs on WGPU Vulkan or Flex CPU. A loaded recognizer keeps all 70 encoder blocks resident across calls. There is no network request, Python runtime, CUDA, PyTorch or ONNX Runtime on the native inference path.
+Offline SenseVoice Small inference in Rust. VK stands for Vulkan. A recognizer keeps all 70 SANM blocks resident on CPU or GPU. CPU inference uses FP32 with runtime SIMD dispatch. The optional Vulkan path loads the system driver dynamically and runs embedded SPIR-V. No network, Python, CUDA or model framework is required for inference.
 
 ## Vulkan acceleration
 
-The default encoder uses custom WGSL on the same Vulkan device and queue as Burn. Check `encoder` in the JSON result. Set `SVK_BURN_ONLY=1` before creating the recognizer to select the original Burn implementation. Unset the variable to restore WGSL. On Intel and NVIDIA, `resident: true` means only the final frame IDs are read back during prediction. When `subgroup_fp16` is true, supported Intel projections accumulate in FP16. Set `SVK_WIDE_ACCUM=1` before creating the recognizer to retain FP32 accumulation with half storage. Unset the variable to restore the faster path. See [performance and parity](docs/performance/ROUND3.md).
+The JSON field `encoder` is `native` for CPU and `spirv` for Vulkan. With `resident: true`, prediction reads back only frame IDs. Intel FP16 subgroup projections can use half accumulation. Set `SVK_WIDE_ACCUM=1` before creating the recognizer for wider accumulation. See [architecture and shader development](docs/ARCHITECTURE.md).
 
 After converting the checkpoint, optionally run `python tools/pack/pack.py models/sensevoice-small` for faster mixed-precision loading. Keep the FP32 file for CPU fallback and regenerate the packed copy when replacing weights. See [packing and hashes](docs/performance/NVIDIA.md).
 
@@ -39,7 +39,7 @@ target/release/sensevkoice transcribe test.wav --backend cpu --threads 4 --no-it
 target/release/sensevkoice benchmark --input test.wav --warmup 5 --iterations 30 --all-devices --json
 ```
 
-Device indices follow WGPU enumeration. A unique case-insensitive name substring such as NVIDIA also works. Auto prefers a discrete GPU, then integrated, then CPU. Explicit GPU requests fail on startup errors unless --cpu-fallback is given. Unsupported FP16 falls back to FP32. Inspect the actual backend, device and precision in JSON. Use auto, zh, en, ja, ko or yue. Long files are segmented in memory.
+Device indices follow Vulkan enumeration. A unique case-insensitive name substring such as NVIDIA also works. Auto prefers a discrete GPU, then integrated, then CPU. Explicit GPU requests fail on startup errors unless --cpu-fallback is given. Unsupported FP16 falls back to FP32. Inspect the actual backend, device and precision in JSON. Use auto, zh, en, ja, ko or yue. Long files are segmented in memory.
 
 ## Streaming
 
@@ -74,7 +74,7 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-For normalized mono samples call engine.transcribe_pcm(&samples, 16000). For signed 16-bit samples use transcribe_i16. Use list_devices() for inventory. The model is shared safely and calls serialize per recognizer. On Windows GNU, **also apply the final link flag in [build.rs](build.rs) to your host binary** to retain CubeCL registration tables. See [decisions](docs/DECISIONS.md).
+For normalized mono samples call engine.transcribe_pcm(&samples, 16000). For signed 16-bit samples use transcribe_i16. Use list_devices() for inventory. The model is shared safely and calls serialize per recognizer.
 
 ## Optional bindings
 

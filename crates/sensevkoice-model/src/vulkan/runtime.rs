@@ -17,12 +17,15 @@ pub(super) struct Buf {
 struct Allocation {
     buf: Buf,
     memory: vk::DeviceMemory,
+    host: bool,
 }
 type Key = (&'static str, [u32; 3]);
 pub(super) struct Runtime {
     pub gpu: Arc<Gpu>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    commands: Vec<vk::CommandBuffer>,
+    reuse: Option<usize>,
     fence: vk::Fence,
     cache: vk::PipelineCache,
     descriptors: vk::DescriptorPool,
@@ -38,6 +41,7 @@ pub(super) struct Runtime {
 }
 const BINDINGS: u32 = 6;
 const SETS: u32 = 1024;
+pub(super) const PLAN_COUNT: usize = 4;
 impl Drop for Runtime {
     fn drop(&mut self) {
         let d = &self.gpu.device;
@@ -71,6 +75,8 @@ impl Runtime {
             gpu,
             pool: Default::default(),
             cmd: Default::default(),
+            commands: Vec::new(),
+            reuse: None,
             fence: Default::default(),
             cache: Default::default(),
             descriptors: Default::default(),
@@ -103,12 +109,13 @@ impl Runtime {
                 &vk::CommandPoolCreateInfo::default().queue_family_index(r.gpu.family),
                 None,
             )?;
-            r.cmd = d.allocate_command_buffers(
+            r.commands = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(r.pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0];
+                    .command_buffer_count(PLAN_COUNT as u32),
+            )?;
+            r.cmd = r.commands[0];
             r.fence = d.create_fence(&Default::default(), None)?;
             r.cache = d.create_pipeline_cache(&Default::default(), None)?;
             r.set_layout = d.create_descriptor_set_layout(
@@ -125,10 +132,10 @@ impl Runtime {
             )?;
             r.descriptors = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(SETS)
+                    .max_sets(SETS * PLAN_COUNT as u32)
                     .pool_sizes(&[vk::DescriptorPoolSize {
                         ty: storage,
-                        descriptor_count: SETS * BINDINGS,
+                        descriptor_count: SETS * BINDINGS * PLAN_COUNT as u32,
                     }]),
                 None,
             )?;
@@ -157,6 +164,21 @@ impl Runtime {
             "invalid buffer length {size}"
         );
         let d = &self.gpu.device;
+        if let Some(index) = self.reuse.as_mut() {
+            let allocation = self
+                .buffers
+                .get(*index)
+                .context("incomplete scratch plan")?;
+            ensure!(
+                allocation.buf.size >= size && allocation.host == host,
+                "incompatible scratch plan"
+            );
+            *index += 1;
+            return Ok(Buf {
+                size,
+                ..allocation.buf
+            });
+        }
         let mem = &self.gpu.memory;
         let flags = if host {
             Mem::HOST_VISIBLE | Mem::HOST_COHERENT
@@ -178,6 +200,7 @@ impl Runtime {
             };
             self.buffers.push(Allocation {
                 buf,
+                host,
                 memory: Default::default(),
             });
             let req = d.get_buffer_memory_requirements(handle);
@@ -280,15 +303,27 @@ impl Runtime {
         a.buf.size = 0;
         Ok(())
     }
+    pub fn select(&mut self, slot: usize) {
+        self.cmd = self.commands[slot];
+    }
     pub fn begin(&mut self, profile: bool) -> Result<()> {
+        self.begin_slot(profile, 0, 0)
+    }
+    // Additional recordings share scratch allocations by ordinal. Descriptors
+    // keep the exact logical range, including for smaller attention matrices.
+    pub fn begin_slot(&mut self, profile: bool, slot: usize, resident: usize) -> Result<()> {
+        self.select(slot);
+        self.reuse = (slot != 0).then_some(resident);
         let d = &self.gpu.device;
         self.labels.clear();
         self.profile = profile;
         // SAFETY: no outstanding work from previous plan. The pool owns
         // this primary command buffer, and the query count covers all sets.
         unsafe {
-            d.reset_command_pool(self.pool, Default::default())?;
-            d.reset_descriptor_pool(self.descriptors, Default::default())?;
+            if slot == 0 {
+                d.reset_command_pool(self.pool, Default::default())?;
+                d.reset_descriptor_pool(self.descriptors, Default::default())?;
+            }
             d.begin_command_buffer(self.cmd, &Default::default())?;
             if profile {
                 ensure!(

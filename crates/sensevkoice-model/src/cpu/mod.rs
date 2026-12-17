@@ -61,46 +61,6 @@ impl Block {
     }
 }
 
-// Process each query independently, reusing one score row per Rayon task.
-// Memory is O(T * workers) instead of O(T^2) for the full attention matrix.
-fn attention(qkv: &[f32], dst: &mut [f32]) {
-    let t = qkv.len() / 1536;
-    dst.par_chunks_exact_mut(128).enumerate().for_each_init(
-        || vec![0.; t],
-        |score, (idx, out)| {
-            let head = idx % 4 * 128;
-            let start = idx / 4 * 1536 + head;
-            let mut query = [0.; 128];
-            for (i, v) in query.iter_mut().enumerate() {
-                *v = qkv[start + i] * 128f32.sqrt().recip();
-            }
-            let mut max = f32::NEG_INFINITY;
-            for (s, row) in score.iter_mut().zip(qkv.chunks_exact(1536)) {
-                let key = &row[512 + head..512 + head + 128];
-                let mut sums = [0.; 8];
-                for (q, k) in query.chunks_exact(8).zip(key.chunks_exact(8)) {
-                    for j in 0..8 {
-                        sums[j] += q[j] * k[j];
-                    }
-                }
-                *s = sums.iter().sum();
-                max = max.max(*s);
-            }
-            let mut total = 0.;
-            for s in score.iter_mut() {
-                *s = (*s - max).exp();
-                total += *s;
-            }
-            out.fill(0.);
-            for (&s, row) in score.iter().zip(qkv.chunks_exact(1536)) {
-                let p = s / total;
-                for (v, &value) in out.iter_mut().zip(&row[1024 + head..]) {
-                    *v += p * value;
-                }
-            }
-        },
-    );
-}
 fn fsmn(qkv: &[f32], weights: &[f32], out: &mut [f32]) {
     let t = qkv.len() / 1536;
     out.par_chunks_exact_mut(512)
@@ -129,7 +89,6 @@ struct Workspace {
     qkv: Vec<f32>,
     context: Vec<f32>,
     intermediate: Vec<f32>,
-    packed: Vec<f32>,
 }
 pub(super) struct Encoder {
     blocks: Vec<Block>,
@@ -184,23 +143,30 @@ impl Encoder {
         );
         let t = input.len() / 560;
         let n = t * 512;
-        let mut guard = self
-            .work
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CPU workspace unavailable"))?;
+        // A trace callback may run another prediction on the same model.
+        // Use temporary storage on contention to avoid locking recursively
+        // or blocking a Rayon worker needed by the current prediction.
+        let mut temporary = Workspace::default();
+        let mut guard = match self.work.try_lock() {
+            Ok(guard) => Some(guard),
+            // Every live activation is overwritten before use on each run.
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
         let Workspace {
             state,
             norm,
             qkv,
             context,
             intermediate,
-            packed,
-        } = &mut *guard;
+        } = guard.as_deref_mut().unwrap_or(&mut temporary);
         state.resize(n, 0.);
         norm.resize(input.len(), 0.);
-        qkv.resize(t * 1536, 0.);
+        // QKV and both attention projections finish before FFN. Alternate
+        // these buffers between packed output and row-major activations.
+        qkv.resize(t * 2048, 0.);
         context.resize(n, 0.);
-        intermediate.resize(t * 2048, 0.);
+        intermediate.resize((t * 2048).max(512 * (t * 2 + t.next_multiple_of(16))), 0.);
         for (i, b) in self.blocks.iter().enumerate() {
             if i == 50 {
                 self.after.apply(state, &mut norm[..n]);
@@ -208,10 +174,11 @@ impl Encoder {
             }
             let x = if i == 0 { input } else { state.as_slice() };
             b.norm1.apply(x, &mut norm[..x.len()]);
-            b.qkv.apply(&norm[..x.len()], qkv, packed);
-            attention(qkv, &mut norm[..n]);
-            b.out.apply(&norm[..n], context, packed);
-            fsmn(qkv, &b.memory, &mut norm[..n]);
+            let fused = &mut qkv[..t * 1536];
+            b.qkv.apply(&norm[..x.len()], fused, intermediate);
+            gemm::attention(fused, &mut norm[..n], intermediate);
+            b.out.apply(&norm[..n], context, intermediate);
+            fsmn(fused, &b.memory, &mut norm[..n]);
             if let Some(f) = trace.as_mut() {
                 f(&format!("attention{i}"), context)?;
                 f(&format!("fsmn{i}"), &norm[..n])?;
@@ -221,11 +188,9 @@ impl Encoder {
                 state[j] = if i == 0 { sum } else { state[j] + sum };
             }
             b.norm2.apply(state, &mut norm[..n]);
-            b.up.apply(&norm[..n], intermediate, packed);
-            for v in intermediate.iter_mut() {
-                *v = v.max(0.);
-            }
-            b.down.apply(intermediate, context, packed);
+            let intermediate = &mut intermediate[..t * 2048];
+            b.up.apply_with::<true>(&norm[..n], intermediate, qkv);
+            b.down.apply(intermediate, context, qkv);
             for j in 0..n {
                 state[j] += context[j];
             }
@@ -240,15 +205,58 @@ impl Encoder {
         }
         if logits || trace.is_some() {
             let mut data = vec![0.; t * 25055];
-            let mut tmp = Vec::new();
-            self.ctc.apply(h, &mut data, &mut tmp);
+
+            self.ctc.apply(h, &mut data, qkv);
             ensure!(data.iter().all(|v| v.is_finite()), "nonfinite logits");
             if let Some(f) = trace {
                 f("logits", &data)?;
             }
             Ok(Output::Logits(data))
         } else {
-            Ok(Output::Ids(self.ctc.ids(h, packed)?))
+            Ok(Output::Ids(self.ctc.ids(h, qkv)?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fsmn_tap_order_and_zero_padding() {
+        let mut weights = vec![0.; 11 * 512];
+        for (tap, row) in weights.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            row[0] = (tap + 1) as f32;
+        }
+        for t in [1usize, 4, 11, 17] {
+            let mut qkv = vec![0.; 1536 * t];
+            let mut output = vec![f32::NAN; 512 * t];
+            for i in 0..t {
+                qkv[i * 1536 + 1024] = (i + 1) as f32;
+                qkv[i * 1536 + 1025] = 4.;
+            }
+            fsmn(&qkv, &weights, &mut output);
+            for (r, row) in output.as_chunks::<512>().0.iter().enumerate() {
+                let sum = (0..11)
+                    .filter_map(|tap| {
+                        let frame = (r + tap).checked_sub(5)?;
+                        (frame < t).then_some((frame + 1) * (tap + 1))
+                    })
+                    .sum::<usize>();
+                assert_eq!(row[0], (sum + r + 1) as f32);
+                assert_eq!(row[1], 4.);
+                assert!(row[2..].iter().all(|&v| v == 0.));
+            }
+        }
+    }
+    #[test]
+    fn norm_constant_input_and_affine() {
+        let norm = Norm {
+            scale: vec![2., 3.],
+            bias: vec![4., 5.],
+        };
+        let mut y = [0.; 4];
+        norm.apply(&[3., 3., -2., 2.], &mut y);
+        assert_eq!(&y[..2], &[4., 5.]);
+        assert!((y[2] - 2.).abs() < 1e-5 && (y[3] - 8.).abs() < 1e-5);
     }
 }

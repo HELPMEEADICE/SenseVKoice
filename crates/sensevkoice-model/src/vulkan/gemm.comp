@@ -22,18 +22,30 @@ void main(){
     vec4 acc[ROWS];
     unroll_for(uint j=0;j<ROWS;j++) acc[j]=vec4(0);
     stage(0,0,ai,bj);
-    for(uint h=0;h<K;h+=STEP){
-        uint slot=(h/STEP)%2;
-        barrier();
-        if(h+STEP<K) stage(1-slot,h+STEP,ai,bj);
-        unroll_for(uint u=0;u<STEP;u++){
-            unroll_for(uint p=0;p<4;p++){
-                vec4 w=right[(slot*STEP+u)*64+p*16+x];
-                unroll_for(uint j=0;j<ROWS;j++){
-                    vec4 src=left[slot*64+r*16+j*STEP+u];
-                    acc[j]=fma(vec4(src[p]),w,acc[j]);
+    // Fetch into registers before the barrier. Keep each tile alive until
+    // all lanes have consumed it. Static slots avoid address arithmetic.
+    for(uint pair=0;pair<K;pair+=2*STEP){
+        unroll_for(uint slot=0;slot<2;slot++){
+            uint h=pair+slot*STEP;
+            if(h>=K) break;
+            uint next=min(h+STEP,K-STEP);
+            V lhs=a[ai+next], rhs[STEP];
+            unroll_for(uint u=0;u<STEP;u++)
+                rhs[u]=b[bj+(next+u)*4*N];
+            barrier();
+            unroll_for(uint u=0;u<STEP;u++){
+                vec4 src[ROWS];
+                unroll_for(uint j=0;j<ROWS;j++)
+                    src[j]=left[slot*64+r*16+j*STEP+u];
+                unroll_for(uint p=0;p<4;p++){
+                    vec4 w=right[(slot*STEP+u)*64+p*16+x];
+                    unroll_for(uint j=0;j<ROWS;j++)
+                        acc[j]=fma(vec4(src[j][p]),w,acc[j]);
                 }
             }
+            left[(1-slot)*64+lane]=vec4(lhs);
+            unroll_for(uint u=0;u<STEP;u++)
+                right[((1-slot)*STEP+u)*64+lane]=vec4(rhs[u]);
         }
     }
     if(id.x>=N) return;

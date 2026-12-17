@@ -2,3 +2,4 @@
 *.wav binary
 *.safetensors binary
 *.onnx binary
+*.spv binary
