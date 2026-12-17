@@ -256,7 +256,10 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
 #[ignore = "requires Intel FP16 subgroups and signed integer dot products"]
 fn intel_signed_projection() -> Result<()> {
     let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
-    ensure!(intel(&gpu) && gpu.dot, "Intel INT8 unavailable");
+    ensure!(
+        intel(&gpu) && gpu.supports_intel_int8(),
+        "Intel INT8 unavailable"
+    );
     let m = 9usize;
     let bits =
         |data: &[f32]| -> Vec<u16> { data.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };

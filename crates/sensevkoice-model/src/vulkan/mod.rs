@@ -144,8 +144,7 @@ fn projection(
 }
 fn intel(g: &Gpu) -> bool {
     g.precision == Precision::Fp16
-        && g.properties.vendor_id == 0x8086
-        && g.subgroup >= 8
+        && g.supports_intel_subgroups()
         && std::env::var_os("SVK_WIDE_ACCUM").is_none()
 }
 impl Encoder {
@@ -153,7 +152,7 @@ impl Encoder {
         let h = gpu.precision == Precision::Fp16;
         let subgroup = intel(&gpu);
         ensure!(
-            !int8 || (subgroup && gpu.dot),
+            !int8 || (subgroup && gpu.supports_intel_int8()),
             "INT8 requires Intel FP16 subgroups and Vulkan integer dot products"
         );
         let mut rt = Runtime::new(gpu)?;
@@ -341,9 +340,7 @@ impl Encoder {
                 &[src, b.first[0], b.first[1], normed],
             )?;
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
-            let intel_attention = rt.gpu.properties.vendor_id == 0x8086
-                && rt.gpu.subgroup >= 8
-                && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2;
+            let intel_attention = rt.gpu.supports_intel_subgroups();
             let short = warp && h && t <= 128;
             rt.dispatch(
                 "qk",
@@ -613,9 +610,7 @@ impl Linear {
     ) -> Result<()> {
         let t = self.t;
         let narrow_sg = self.subgroup && p.h && p.n.is_multiple_of(64);
-        let sg = rt.gpu.properties.vendor_id == 0x8086
-            && rt.gpu.subgroup >= 8
-            && rt.gpu.properties.api_version >= ash::vk::API_VERSION_1_2;
+        let sg = rt.gpu.supports_intel_subgroups();
         let mode = if p.n == 2048 {
             1
         } else if residual.is_some() && !sg {
