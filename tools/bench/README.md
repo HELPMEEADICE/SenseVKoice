@@ -38,3 +38,24 @@ python -X utf8 tests/multilingual.py --device NVIDIA --verify
 The check requires a complete alternating run with matching recognition and a nearest-rank end-to-end P95 strictly below 20 ms in **every** candidate process. Pooled percentiles are descriptive. Pass matching `--pairs` and `--iterations` to both scripts if changing the run length. Loading, first inference and warmup are excluded. The multilingual check compares the release CLI's GPU outputs against CPU on five examples in two language modes. Agreement does not establish corpus error rates.
 
 For longer runs, add `--window 200` to check every consecutive 200 requests within each process. A single candidate window with P95 at or above 20 ms fails the check. Add `--sustained path/to/benchmark.json` to also check a separate candidate CLI run with the same input, device, thread count and warmup. That run is reported separately from the paired percentiles. Run `python tools/bench/test_check_nv5.py` for the offline gate tests.
+
+## Native engine regression suite
+
+Keep the old and new release executables under separate paths. Run from the project root. Install the benchmark dependencies listed above, generate fixtures, prepare the five WAVs using the multilingual script, and export both PyTorch captures with the updated exporter in this tree. The Chinese and Korean features must be the same files for each build. Use scratch/audio/cmvn.f32 and scratch/koa/cmvn.f32, respectively. Each output directory must be new.
+
+```powershell
+python tools/reference/export.py scratch/model.py models/sensevoice-small scratch/audio/cmvn.f32 scratch/pytorch/audio
+python tools/reference/export.py scratch/model.py models/sensevoice-small scratch/koa/cmvn.f32 scratch/pytorch/koa
+python tools/bench/native_matrix.py scratch/original.exe scratch/base
+python tools/bench/native_matrix.py target/release/sensevkoice.exe scratch/new
+python tools/bench/native_summary.py scratch/new --reference scratch/base
+python tools/bench/native_replay.py scratch/original.exe scratch/replay-base
+python tools/bench/native_replay.py target/release/sensevkoice.exe scratch/replay-new --reference scratch/replay-base
+python tools/bench/native_trace.py scratch/original-compare.exe scratch/base/devices.json scratch/pytorch scratch/trace-base --legacy
+cargo build --release --locked -p sensevkoice-model --example compare
+python tools/bench/native_trace.py target/release/examples/compare.exe scratch/new/devices.json scratch/pytorch scratch/trace-new
+./tools/bench/wddm.ps1 scratch/original.exe scratch/wddm-base
+./tools/bench/wddm.ps1 target/release/sensevkoice.exe scratch/wddm-new
+```
+
+The matrix repeats the resampled Chinese fixture to the requested duration. Each cell launches a separate process with one first inference, five warmups and 30 measured calls. The default CPU thread count is four. Use --cases or --seconds to isolate a regression. The summary reports positive latency reduction for faster candidates. Use paired.py to retest borderline changes. Replay checks both language modes, ITN-off Chinese and the sequence of all partial and final events from stdin. Trace runs include a separate check of uninstrumented prediction. The original compare executable emits 212 tensors and lacks the final norm hook. The new exporter and compare program include 213. WDDM values are sampled per PID and adapter, in separate runs, so a missed allocation can underestimate the true peak. Dedicated and shared peaks can occur at different times.
