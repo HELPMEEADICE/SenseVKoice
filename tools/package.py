@@ -15,7 +15,7 @@ tree = subprocess.check_output(['cargo','tree','--locked','--offline','-p','sens
 records = sorted({line.removesuffix(' (*)') for line in tree.splitlines() if not line.startswith('sensevkoice')})
 with ZipFile(dest,'w',compression=ZIP_DEFLATED,compresslevel=3,strict_timestamps=False) as z:
     z.write(Path('target/release')/exe,exe)
-    for asset in ['LICENSE','README.md','README.zh-CN.md','Cargo.lock','Cargo.toml','build.rs','rust-toolchain.toml']:
+    for asset in ['LICENSE','README.md','README.zh-CN.md','Cargo.lock','Cargo.toml','rust-toolchain.toml']:
         z.write(asset)
     for f in (path for d in ['docs','tools','crates','bindings','tests','benches'] for path in Path(d).rglob('*') if '__pycache__' not in path.parts):
         if f.is_file():

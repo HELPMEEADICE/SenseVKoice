@@ -7,13 +7,11 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 sensevkoice-core.workspace = true
-burn = { workspace = true, features = ["vulkan"] }
 bytemuck = "1"
 half = { version = "2", default-features = false, features = ["std"] }
-pollster = "0.4"
 safetensors = "0.8"
 serde_json.workspace = true
 
-[dev-dependencies]
-burn = { workspace = true, features = ["flex"] }
+rayon = "1"
+ash.workspace = true
 sensevkoice-backend = { path = "../sensevkoice-backend" }
