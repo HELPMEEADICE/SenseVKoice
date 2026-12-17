@@ -398,7 +398,7 @@ impl Encoder {
         let State { rt, resident, plan } = &mut *state;
         let t = t as u32;
         let cache = !logits && trace.is_none();
-        if !cache || plan.as_ref().is_none_or(|p| p.t != t) {
+        if !cache || rt.profile || plan.as_ref().is_none_or(|p| p.t != t) {
             *plan = None;
             rt.truncate(*resident);
             *plan = Some(self.record(rt, t, trace.is_some(), logits, false)?);
@@ -445,6 +445,10 @@ impl Encoder {
             .lock()
             .map_err(|_| anyhow::anyhow!("Vulkan state poisoned"))?;
         let State { rt, resident, plan } = &mut *state;
+        if rt.profile && plan.is_some() {
+            rt.submit()?;
+            return rt.timings();
+        }
         let old = plan
             .take()
             .filter(|p| p.t > 0)
@@ -453,6 +457,7 @@ impl Encoder {
         rt.truncate(*resident);
         let p = self.record(rt, old.t, false, false, true)?;
         rt.write(p.input, 0, &input)?;
+        *plan = Some(p);
         rt.submit()?;
         rt.timings()
     }
