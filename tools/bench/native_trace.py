@@ -31,7 +31,6 @@ def main():
             continue
         env = os.environ.copy()
         env.pop("SVK_PROFILE_INT8", None)
-        env.pop("SVK_BURN_ONLY", None)
         flags = []
         if "--device" in options:
             vendor = options[options.index("--device")+1]

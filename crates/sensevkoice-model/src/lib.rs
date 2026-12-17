@@ -221,6 +221,17 @@ impl Model {
             Engine::Cpu(_) => bail!("GPU timestamps require Vulkan"),
         }
     }
+    /// Live and allocated bytes in encoder buffers, excluding driver internals.
+    pub fn buffer_bytes(&self) -> (u64, u64) {
+        match &self.engine {
+            Engine::Cpu(c) => {
+                let bytes = c.bytes();
+                let (used, reserved) = c.scratch_bytes();
+                (bytes + used, bytes + reserved)
+            }
+            Engine::Vulkan(g) => (g.bytes(), g.reserved()),
+        }
+    }
     pub fn encoder_bytes(&self) -> u64 {
         match &self.engine {
             Engine::Cpu(c) => c.bytes(),

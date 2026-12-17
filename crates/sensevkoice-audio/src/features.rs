@@ -122,7 +122,7 @@ impl Frontend {
         for (index, (frame, bins)) in pcm
             .windows(WINDOW)
             .step_by(160)
-            .zip(out.chunks_exact_mut(BINS))
+            .zip(out.as_chunks_mut::<BINS>().0)
             .enumerate()
         {
             // Overlap independent additions while preserving the original
@@ -203,7 +203,7 @@ mod tests {
         for (frame, actual) in pcm
             .windows(WINDOW)
             .step_by(160)
-            .zip(grouped.chunks_exact(BINS))
+            .zip(grouped.as_chunks::<BINS>().0)
         {
             let mut expected = [0.; BINS];
             f.fbank_block(frame, &mut expected);

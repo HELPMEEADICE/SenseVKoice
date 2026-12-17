@@ -18,6 +18,7 @@ struct Allocation {
     buf: Buf,
     memory: vk::DeviceMemory,
     host: bool,
+    reserved: u64,
 }
 type Key = (&'static str, [u32; 3]);
 pub(super) struct Runtime {
@@ -148,6 +149,9 @@ impl Runtime {
     pub fn bytes(&self) -> u64 {
         self.buffers.iter().map(|a| a.buf.size).sum()
     }
+    pub fn reserved(&self) -> u64 {
+        self.buffers.iter().map(|a| a.reserved).sum()
+    }
     pub fn truncate(&mut self, n: usize) {
         let d = &self.gpu.device;
         for a in self.buffers.drain(n..) {
@@ -201,6 +205,7 @@ impl Runtime {
             self.buffers.push(Allocation {
                 buf,
                 host,
+                reserved: 0,
                 memory: Default::default(),
             });
             let req = d.get_buffer_memory_requirements(handle);
@@ -221,6 +226,7 @@ impl Runtime {
                     .memory_type_index(ty),
                 None,
             )?;
+            self.buffers[buf.index].reserved = req.size;
             self.buffers[buf.index].memory = memory;
             d.bind_buffer_memory(handle, memory, 0)?;
             Ok(buf)
@@ -301,6 +307,7 @@ impl Runtime {
         a.buf.handle = Default::default();
         a.memory = Default::default();
         a.buf.size = 0;
+        a.reserved = 0;
         Ok(())
     }
     pub fn select(&mut self, slot: usize) {
@@ -435,7 +442,7 @@ impl Runtime {
         }
         let mut times = BTreeMap::new();
         let mask = u64::MAX >> (64 - self.gpu.timestamp_bits);
-        for (name, p) in self.labels.iter().zip(values.chunks_exact(2)) {
+        for (name, p) in self.labels.iter().zip(values.as_chunks::<2>().0) {
             *times.entry(*name).or_default() += (p[1].wrapping_sub(p[0]) & mask) as f64
                 * self.gpu.properties.limits.timestamp_period as f64
                 / 1e6;
