@@ -347,7 +347,13 @@ impl Encoder {
                 rt.dispatch(
                     "softmax_av",
                     if warp { spv!("warp", h) } else { spv!("av", h) },
-                    [0; 3],
+                    // Preserve every key. Bucket the shared softmax row so short
+                    // utterances can keep more warps resident on the SM.
+                    if warp {
+                        [t.next_power_of_two().max(128), 0, 0]
+                    } else {
+                        [0; 3]
+                    },
                     params,
                     [4, t, 1],
                     &[qkv, scores, att],

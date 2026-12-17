@@ -6,10 +6,12 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 RO(0,V,qkv); RO(1,float,s); RW(2,V,y);
-shared float p[2048];
 #ifdef WARP
+layout(constant_id=0) const uint capacity=2048;
+shared float p[capacity];
 layout(local_size_x=32) in;
 #else
+shared float p[2048];
 layout(local_size_x=128) in;
 shared float temp[128];
 float reduce(float v,bool peak){
