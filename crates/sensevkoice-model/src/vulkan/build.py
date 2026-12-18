@@ -9,7 +9,12 @@ Path("spv").mkdir(exist_ok=True)
 
 def compile_shader(name, source, *defines):
     path = f"spv/{name}.spv"
-    target = "vulkan1.3" if "DOT" in defines else ("vulkan1.2" if "HALF" in defines or source.startswith("intel") else "vulkan1.1")
+    if "DOT" in defines or source == "nv_coop":
+        target = "vulkan1.3"
+    elif "HALF" in defines or source.startswith("intel"):
+        target = "vulkan1.2"
+    else:
+        target = "vulkan1.1"
     run(["glslangValidator", "--target-env", target, "-o", path + ".raw",
          *(f"-D{x}" for x in defines), f"{source}.comp"], check=True)
     run(["spirv-opt", "-O", "--strip-debug", path + ".raw", "-o", path], check=True)
@@ -26,6 +31,8 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("nv" + suffix, "gemm", *defs, "ROWS=2")
 compile_shader("direct", "intel", "HALF", "DIRECT", "PAIRED", "ROWS=8")
 compile_shader("compact", "intel", "HALF", "DIRECT", "ROWS=8")
+compile_shader("sparse_up", "intel", "HALF", "DIRECT", "ROWS=8", "SPARSE_UP")
+compile_shader("sparse_down", "sparse_down", "HALF")
 compile_shader("intel", "intel", "HALF", "ROWS=8")
 compile_shader("pack", "pack", "HALF")
 compile_shader("quant", "quant", "HALF")
@@ -34,6 +41,7 @@ for rows in (4, 8):
 
 compile_shader("dot_single", "intel", "HALF", "DOT", "ROWS=8", "SINGLE")
 compile_shader("softmax", "softmax")
+compile_shader("soft_local", "soft_local")
 for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("intel_norm" + suffix, "norm_sg", *defs, "LANES=8")
     compile_shader("nv_norm" + suffix, "norm_sg", *defs, "LANES=32")
@@ -45,3 +53,5 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
 compile_shader("nv_short", "nv_short", "HALF")
 compile_shader("nv_tiny", "nv_tiny", "HALF")
 compile_shader("nv_medium", "nv_medium", "HALF")
+for cols in (16, 32):
+    compile_shader(f"nv_coop{cols}", "nv_coop", "HALF", f"BLOCK={cols // 8}")

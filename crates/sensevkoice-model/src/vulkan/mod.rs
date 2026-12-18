@@ -378,14 +378,14 @@ impl Encoder {
                     &[qkv, scores],
                 )?;
                 if intel_attention {
-                    rt.dispatch(
-                        "softmax",
-                        spv!("softmax"),
-                        [0; 3],
-                        params,
-                        [4 * t, 1, 1],
-                        &[scores],
-                    )?;
+                    // Bucket by 32 keys to limit pipeline variants. Above 192
+                    // frames keep the streaming version to bound register use.
+                    let (shader, spec) = if t <= 192 {
+                        (spv!("soft_local"), [t.div_ceil(32) * 4, 0, 0])
+                    } else {
+                        (spv!("softmax"), [0; 3])
+                    };
+                    rt.dispatch("softmax", shader, spec, params, [4 * t, 1, 1], &[scores])?;
                     rt.dispatch(
                         "av",
                         spv!("intel_av", h),
@@ -458,8 +458,32 @@ impl Encoder {
                 grid,
                 &[dst, b.second[0], b.second[1], normed],
             )?;
-            linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
-            linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+            if interleave && b.up.h && b.up.scale.is_none() {
+                // Both projections share the same precision and quantization.
+                // FSMN has consumed context. Reuse it for 512 mask words per
+                // eight frames (2048 * ceil(t/8) bytes fits even at t = 1).
+                let tiles = t.div_ceil(8);
+                rt.dispatch(
+                    "ffn_up_relu",
+                    spv!("sparse_up"),
+                    [128, 512, 1],
+                    params,
+                    [32, tiles, 1],
+                    &[normed, b.up.w, b.up.b, wide, context],
+                )?;
+                rt.dispatch(
+                    "ffn_down",
+                    spv!("sparse_down"),
+                    [0; 3],
+                    params,
+                    [8, tiles, 1],
+                    &[wide, b.down.w, b.down.b, att, context],
+                )?;
+                rt.dispatch("residual", spv!("add16"), [0; 3], params, grid, &[att, dst])?;
+            } else {
+                linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
+                linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+            }
             capture(rt, format!("layer{i}"), dst, false)?;
         }
         rt.dispatch(
@@ -719,6 +743,22 @@ impl Linear {
                 params,
                 subgroup_grid,
                 &[x, p.w, p.b, y],
+            )?;
+        } else if p.h && rt.gpu.nvidia_coop() && t >= 16 && p.n.is_multiple_of(32) {
+            // The 512-column projections need more independent warps.
+            // Wider projections reuse each 16x16 input tile four times.
+            let (shader, cols) = if p.n == 512 {
+                (spv!("nv_coop16"), 16)
+            } else {
+                (spv!("nv_coop32"), 32)
+            };
+            rt.dispatch(
+                label,
+                shader,
+                spec,
+                params,
+                [p.n / cols, t.div_ceil(16), 1],
+                &[x, p.w, p.b, y, residual.unwrap_or(x)],
             )?;
         } else {
             // At 81..=104 frames the wide projections have only 6-7 row

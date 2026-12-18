@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+// 2048 -> 512 FFN, eight frames per tile. All lanes read the same mask,
+// so each broadcast has all eight source lanes active. Visiting set bits
+// from low to high retains the dense kernel's order for nonzero channels.
+RO(0,float16_t,a); RO(1,V,b); RO(2,V,bias); RW(3,V,y); RO(4,uvec4,masks);
+layout(local_size_x=16) in;
+void main(){
+    uvec2 tile=g.xy;
+    if((tile.y|3u)<gl_NumWorkGroups.y)
+        tile=(tile&~3u)|(tile.yx&3u);
+    uint base=tile.y*8;
+    uint col=tile.x*16+lane;
+    uint row=min(base+gl_SubgroupInvocationID%8,t-1);
+    V acc[8];
+    unroll_for(int j=0;j<8;j++) acc[j]=V(0);
+    for(uint h=0;h<128;h++){
+        // Four adjacent expansion vectors each contribute four bits.
+        uvec4 bits=masks[tile.y*128+h];
+        uint mask=bits.x|(bits.y<<4)|(bits.z<<8)|(bits.w<<12);
+        while(mask!=0){
+            uint k=h*16+uint(findLSB(mask));
+            mask&=mask-1;
+            float16_t x=a[((k>>2)*t+row)*4+(k&3u)];
+            V w=b[k*128+col];
+            unroll_for(int j=0;j<8;j++){
+                acc[j]=fma(V(subgroupBroadcast(x,j)),w,acc[j]);
+            }
+        }
+    }
+    unroll_for(int j=0;j<8;j++) if(base+j<t)
+        y[(base+j)*128+col]=V(vec4(acc[j])+vec4(bias[col]));
+}

@@ -441,7 +441,7 @@ fn interleaved_projections_match_row_major() -> Result<()> {
         };
         let input = values(t * k);
         let mut packed = vec![0u16; t * k];
-        for (i, x) in input.chunks_exact(4).enumerate() {
+        for (i, x) in input.as_chunks::<4>().0.iter().enumerate() {
             let j = (i % (k / 4) * t + i / (k / 4)) * 4;
             packed[j..j + 4].copy_from_slice(x);
         }
@@ -471,7 +471,7 @@ fn interleaved_projections_match_row_major() -> Result<()> {
         rt.submit()?;
         let lhs = rt.read(expected, size as usize)?;
         let rhs = rt.read(actual, size as usize)?;
-        for (i, x) in lhs.chunks_exact(8).enumerate() {
+        for (i, x) in lhs.as_chunks::<8>().0.iter().enumerate() {
             let j = if n == 2048 {
                 i % (n / 4) * t + i / (n / 4)
             } else {
@@ -479,6 +479,206 @@ fn interleaved_projections_match_row_major() -> Result<()> {
             };
             assert_eq!(x, &rhs[j * 8..j * 8 + 8], "{k}x{n} vector {i}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Intel FP16 subgroups"]
+fn sparse_ffn_matches_compact() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
+    ensure!(intel(&gpu) && gpu.subgroup_f16, "Intel FP16 required");
+    let mut rt = Runtime::new(gpu)?;
+    rt.start_upload()?;
+    let mut upload = |len: usize, pattern: fn(usize) -> i32| {
+        let bits: Vec<_> = (0..len)
+            .map(|i| f16::from_f32(pattern(i) as f32 / 256.).to_bits())
+            .collect();
+        rt.upload(bytemuck::cast_slice(&bits))
+    };
+    // Alternate empty 16-channel blocks with different active bits per frame.
+    let up = upload(512 * 2048, |i| {
+        let col = i % 2048;
+        if col % 32 >= 16 && (2047 - col) % 43 == i / 2048 {
+            128 + (col % 119) as i32
+        } else {
+            0
+        }
+    })?;
+    let up_bias = upload(2048, |i| (i % 3) as i32 - 8)?;
+    let down = upload(2048 * 512, |i| (i * 37 % 239) as i32 - 119)?;
+    let down_bias = upload(512, |i| (i % 11) as i32 - 5)?;
+    rt.end_upload()?;
+    for t in [1u32, 17, 39] {
+        // One-hot inputs in channel-major order. Only the last frame sets bit 2047.
+        let mut input = vec![0u16; t as usize * 512];
+        for frame in 0..t {
+            let k = t - 1 - frame;
+            input[((k / 4 * t + frame) * 4 + k % 4) as usize] = f16::ONE.to_bits();
+        }
+        let bytes = u64::from(t) * 1024;
+        let x = rt.alloc(bytes, true)?;
+        rt.write(x, 0, bytemuck::cast_slice(&input))?;
+        let wide = rt.alloc(4 * bytes, true)?;
+        let sparse_wide = rt.alloc(4 * bytes, true)?;
+        let expected = rt.alloc(bytes, true)?;
+        let actual = rt.alloc(bytes, true)?;
+        let masks = rt.alloc(2 * bytes, false)?;
+        let params = [t, 0, 0];
+        let up_grid = [32, t.div_ceil(8), 1];
+        let down_grid = [8, t.div_ceil(8), 1];
+        rt.begin(false)?;
+        rt.dispatch(
+            "up",
+            spv!("compact"),
+            [128, 512, 1],
+            params,
+            up_grid,
+            &[x, up, up_bias, wide],
+        )?;
+        rt.dispatch(
+            "down",
+            spv!("compact"),
+            [512, 128, 0],
+            params,
+            down_grid,
+            &[wide, down, down_bias, expected],
+        )?;
+        rt.dispatch(
+            "sparse_up",
+            spv!("sparse_up"),
+            [128, 512, 1],
+            params,
+            up_grid,
+            &[x, up, up_bias, sparse_wide, masks],
+        )?;
+        rt.dispatch(
+            "sparse_down",
+            spv!("sparse_down"),
+            [0; 3],
+            params,
+            down_grid,
+            &[sparse_wide, down, down_bias, actual, masks],
+        )?;
+        rt.finish()?;
+        rt.submit()?;
+        for (stage, a, b) in [("up", wide, sparse_wide), ("down", expected, actual)] {
+            let lhs = rt.read(a, a.size as usize)?;
+            let rhs = rt.read(b, b.size as usize)?;
+            let diff = lhs.iter().zip(&rhs).position(|(a, b)| a != b);
+            ensure!(diff.is_none(), "{stage} T={t} mismatch at byte {diff:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NVIDIA FP16 cooperative matrices"]
+fn cooperative_projection_tiles() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
+    ensure!(gpu.nvidia_coop(), "NVIDIA cooperative matrices unavailable");
+    // The sum of 2048 signed products fits in 22 bits at scale 1/1024.
+    // Only the final half conversion rounds, before the FP32 residual.
+    let sample = |i: usize| ((i as u32).wrapping_mul(0x9e37_79b1) >> 26) as f32 / 32. - 1.;
+    let bits = |len| {
+        (0..len)
+            .map(|i| f16::from_f32(sample(i)).to_bits())
+            .collect::<Vec<_>>()
+    };
+    for (k, n) in [
+        (560, 1536),
+        (512, 1536),
+        (512, 512),
+        (512, 2048),
+        (2048, 512),
+        (512, 25056),
+    ] {
+        let mut rt = Runtime::new(gpu.clone())?;
+        rt.start_upload()?;
+        let mut x = rt.upload(bytemuck::cast_slice(&bits(171 * k)))?;
+        let p = Projection {
+            w: rt.upload(bytemuck::cast_slice(&bits(k * n)))?,
+            b: rt.upload(bytemuck::cast_slice(&bits(n)))?,
+            k: k as u32,
+            n: n as u32,
+            h: true,
+            scale: None,
+        };
+        rt.end_upload()?;
+        for t in [16, 17, 33, 87, 171] {
+            let linear = Linear {
+                t: t as u32,
+                subgroup: false,
+                quant: None,
+            };
+            x.size = (2 * t * k) as u64;
+            let y = rt.alloc((2 * t * n) as u64, true)?;
+            let add = if k == 2048 { 0.125f32 + 1. / 8192. } else { 0. };
+            let residual = if k == 2048 {
+                let dst = rt.alloc(2 * y.size, true)?;
+                rt.write(dst, 0, bytemuck::cast_slice(&vec![add; t * n]))?;
+                Some(dst)
+            } else {
+                None
+            };
+            rt.begin(false)?;
+            linear.run(&mut rt, "projection", x, &p, y, residual)?;
+            rt.finish()?;
+            rt.submit()?;
+            let actual = read_float(&rt, residual.unwrap_or(y), residual.is_none())?;
+            for i in 0..t {
+                for j in [0, 3, 7, 8, 15, 16, 31, 32, 63, 64, n / 2, n - 2, n - 1] {
+                    let dot = (0..k)
+                        .map(|s| sample(i * k + s) * sample(s * n + j))
+                        .sum::<f32>();
+                    let v = dot + sample(j);
+                    let rounded = f16::from_f32(if n == 2048 { v.max(0.) } else { v });
+                    assert_eq!(
+                        actual[i * n + j],
+                        rounded.to_f32() + add,
+                        "{t}x{k}x{n} at {i},{j}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Intel subgroups"]
+fn local_softmax_preserves_scores() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp32)?;
+    ensure!(gpu.supports_intel_subgroups(), "Intel subgroups required");
+    let mut rt = Runtime::new(gpu)?;
+    for t in [1u32, 5, 32, 33, 64, 87, 96, 97, 128, 129, 160, 171, 192] {
+        let data: Vec<f32> = (0..4 * t * t)
+            .map(|i| (i * 37 % 257) as f32 / 8. - 16.)
+            .collect();
+        let bytes = bytemuck::cast_slice(&data);
+        let expected = rt.alloc(bytes.len() as u64, true)?;
+        let actual = rt.alloc(bytes.len() as u64, true)?;
+        rt.begin(false)?;
+        for (buffer, shader, count) in [
+            (expected, spv!("softmax"), 0),
+            (actual, spv!("soft_local"), t.div_ceil(32) * 4),
+        ] {
+            rt.write(buffer, 0, bytes)?;
+            rt.dispatch(
+                "softmax",
+                shader,
+                [count, 0, 0],
+                [t, 0, 0],
+                [4 * t, 1, 1],
+                &[buffer],
+            )?;
+        }
+        rt.finish()?;
+        rt.submit()?;
+        ensure!(
+            rt.read(actual, bytes.len())? == rt.read(expected, bytes.len())?,
+            "T={t} softmax mismatch"
+        );
     }
     Ok(())
 }

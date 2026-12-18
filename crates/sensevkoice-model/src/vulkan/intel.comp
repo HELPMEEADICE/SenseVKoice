@@ -29,6 +29,9 @@ RO(1,V,b);
 #endif
 #endif
 RO(2,V,bias); RW(3,V,y);
+#ifdef SPARSE_UP
+RW(4,uint,masks);
+#endif
 layout(local_size_x=16) in;
 void main(){
 #ifdef WIDE
@@ -122,17 +125,29 @@ void main(){
         }
     }
     if(channel>=N) return;
+#ifdef SPARSE_UP
+    // Each bit describes a scalar channel across the valid rows in this
+    // tile. Test the rounded ReLU result consumed by the down projection.
+    uvec4 nz=uvec4(0);
+#endif
     unroll_for(uint j=0;j<ROWS;j++) if(base+j<t){
 #ifdef DOT
         vec4 v=vec4(acc[j])*rows[base+j]*cols[col]+vec4(bias[col]);
 #else
         vec4 v=vec4(acc[j])+vec4(other[j])+vec4(bias[col]);
 #endif
-#if defined(DIRECT) && !defined(PAIRED)
+#ifdef SPARSE_UP
+        V value=V(max(v,vec4(0)));
+        nz|=uvec4(notEqual(value,V(0)));
+        y[col*t+base+j]=value;
+#elif defined(DIRECT) && !defined(PAIRED)
         uint dst=mode==1 ? col*t+base+j : (base+j)*N+col;
         y[dst]=V(mode==1?max(v,vec4(0)):v);
 #else
         y[(base+j)*N+col]=V(mode==1?max(v,vec4(0)):v);
 #endif
     }
+#ifdef SPARSE_UP
+    masks[tile.y*N+col]=nz.x|(nz.y<<1)|(nz.z<<2)|(nz.w<<3);
+#endif
 }

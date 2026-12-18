@@ -1,6 +1,6 @@
 # CPU 与 Vulkan 实测
 
-原生 Rust 与 Vulkan 版本见[2026 年 12 月 18 日验收报告](performance/native/RESULTS.md)。后续两轮 Vulkan FP16 优化见[双设备基准](performance/VULKAN-AB.md)和[Intel 投影与 NVIDIA 注意力复测](performance/VULKAN-LAYOUT.md)。以下保留历史记录。
+最新 Vulkan FP16 实测见 [Intel 稀疏 FFN 与 NVIDIA 协作矩阵](performance/VULKAN-PROJECTIONS.md)，包含逐次交替测量、分项对照、模型加载和精度检查。此前的结果见[原生版本验收](performance/native/RESULTS.md)、[双设备基准](performance/VULKAN-AB.md)和[投影与注意力复测](performance/VULKAN-LAYOUT.md)。以下保留历史记录。
 
 **下表为优化前基线。** 上一版见 [WGSL 初次优化](performance/OPTIMIZATION.md)，当时的默认实现见 [Intel 子组和常驻 CTC 基准](performance/ROUND3.md)。
 

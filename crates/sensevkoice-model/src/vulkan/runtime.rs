@@ -16,10 +16,35 @@ pub(super) struct Buf {
 }
 struct Allocation {
     buf: Buf,
-    memory: vk::DeviceMemory,
+    // For a shared block only the first buffer owns the allocation.
+    owned_memory: vk::DeviceMemory,
     host: bool,
     reserved: u64,
 }
+
+// Keep the original per-tensor VkBuffers and zero descriptor offsets. Only
+// their backing allocations are shared during the resident weight upload.
+const WEIGHT_BLOCK: u64 = 16 << 20;
+struct WeightBlock {
+    memory: vk::DeviceMemory,
+    ty: u32,
+    used: u64,
+}
+impl WeightBlock {
+    fn claim(&mut self, ty: u32, req: vk::MemoryRequirements) -> Option<(vk::DeviceMemory, u64)> {
+        if ty != self.ty {
+            return None;
+        }
+        let offset = self.used.checked_next_multiple_of(req.alignment)?;
+        let end = offset.checked_add(req.size)?;
+        if end > WEIGHT_BLOCK {
+            return None;
+        }
+        self.used = end;
+        Some((self.memory, offset))
+    }
+}
+
 type Key = (&'static str, [u32; 3]);
 pub(super) struct Runtime {
     pub gpu: Arc<Gpu>,
@@ -39,6 +64,7 @@ pub(super) struct Runtime {
     pub labels: Vec<&'static str>,
     pub profile: bool,
     stage: Option<Buf>,
+    weight_blocks: Vec<WeightBlock>,
     used: u64,
 }
 const BINDINGS: u32 = 6;
@@ -122,6 +148,7 @@ impl Runtime {
             labels: vec![],
             profile: false,
             stage: None,
+            weight_blocks: Vec::new(),
             used: 0,
         };
         let d = &r.gpu.device;
@@ -187,11 +214,13 @@ impl Runtime {
     }
     pub fn truncate(&mut self, n: usize) {
         let d = &self.gpu.device;
-        for a in self.buffers.drain(n..) {
+        self.weight_blocks.clear();
+        // A block owner always precedes all its borrowers in the vector.
+        for a in self.buffers.drain(n..).rev() {
             // SAFETY: called only after the last fence or before submission.
             unsafe {
                 d.destroy_buffer(a.buf.handle, None);
-                d.free_memory(a.memory, None);
+                d.free_memory(a.owned_memory, None);
             }
         }
     }
@@ -218,8 +247,8 @@ impl Runtime {
         }
         let mem = &self.gpu.memory;
         let usage = Usage::TRANSFER_SRC | Usage::TRANSFER_DST | Usage::STORAGE_BUFFER;
-        // SAFETY: exclusive access; matching memory type, alignment zero and
-        // requirement size are checked before binding. Drop covers failures.
+        // SAFETY: exclusive access. Every binding uses a compatible type and
+        // an aligned, non-overlapping range. Drop covers partial allocation.
         unsafe {
             let handle = d.create_buffer(
                 &vk::BufferCreateInfo::default().size(size).usage(usage),
@@ -234,27 +263,69 @@ impl Runtime {
                 buf,
                 host,
                 reserved: 0,
-                memory: Default::default(),
+                owned_memory: Default::default(),
             });
-            let req = d.get_buffer_memory_requirements(handle);
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            d.get_buffer_memory_requirements2(
+                &vk::BufferMemoryRequirementsInfo2::default().buffer(handle),
+                &mut requirements,
+            );
+            let req = requirements.memory_requirements;
             let ty = memory_type(mem, req, host)
                 .context("no compatible Vulkan memory heap large enough for buffer")?;
-            let memory = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ty),
-                None,
-            )?;
-            self.buffers[buf.index].reserved = req.size;
-            self.buffers[buf.index].memory = memory;
+            let heap = mem.memory_types[ty as usize].heap_index as usize;
+            let pool = !host
+                && self.stage.is_some()
+                && dedicated.requires_dedicated_allocation == 0
+                && req.size <= WEIGHT_BLOCK / 2
+                && mem.memory_heaps[heap].size >= WEIGHT_BLOCK;
+            // First fit lets small bias and norm tensors fill the gaps left
+            // by multi-MiB projections. The large CTC matrix stays separate.
+            if pool
+                && let Some((memory, offset)) = self
+                    .weight_blocks
+                    .iter_mut()
+                    .find_map(|block| block.claim(ty, req))
+            {
+                d.bind_buffer_memory(handle, memory, offset)?;
+                return Ok(buf);
+            }
+            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
+            let mut info = vk::MemoryAllocateInfo::default()
+                .allocation_size(if pool { WEIGHT_BLOCK } else { req.size })
+                .memory_type_index(ty);
+            if dedicated.requires_dedicated_allocation != 0 {
+                info = info.push_next(&mut dedicated_info);
+            }
+            let memory = match d.allocate_memory(&info, None) {
+                Err(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ) if pool => {
+                    // A smaller dedicated allocation can still fit under pressure.
+                    info.allocation_size = req.size;
+                    d.allocate_memory(&info, None)?
+                }
+                result => result?,
+            };
+            self.buffers[buf.index].reserved = info.allocation_size;
+            self.buffers[buf.index].owned_memory = memory;
             d.bind_buffer_memory(handle, memory, 0)?;
+            if pool && info.allocation_size == WEIGHT_BLOCK {
+                self.weight_blocks.push(WeightBlock {
+                    memory,
+                    ty,
+                    used: req.size,
+                });
+            }
             Ok(buf)
         }
     }
     pub fn write(&self, b: Buf, offset: u64, data: &[u8]) -> Result<()> {
         ensure!(offset + data.len() as u64 <= b.size, "upload overflow");
         let d = &self.gpu.device;
-        let m = self.buffers[b.index].memory;
+        ensure!(self.buffers[b.index].host, "not an upload buffer");
+        let m = self.buffers[b.index].owned_memory;
         // SAFETY: private coherent staging allocation, unmapped and idle,
         // disjoint from input. Bounds above cover the entire copy.
         unsafe {
@@ -267,7 +338,8 @@ impl Runtime {
     pub fn read(&self, b: Buf, size: usize) -> Result<Vec<u8>> {
         ensure!(size as u64 <= b.size, "read overflow");
         let d = &self.gpu.device;
-        let m = self.buffers[b.index].memory;
+        ensure!(self.buffers[b.index].host, "not a readback buffer");
+        let m = self.buffers[b.index].owned_memory;
         let mut data = vec![0; size];
         // SAFETY: the completed fence makes the copied coherent staging
         // range visible. Mapping is private until the matching unmap.
@@ -310,21 +382,23 @@ impl Runtime {
     }
     pub fn start_upload(&mut self) -> Result<()> {
         self.stage = Some(self.alloc(64 << 20, true)?);
+        self.used = 0;
         self.begin(false)
     }
     pub fn end_upload(&mut self) -> Result<()> {
         self.finish()?;
         self.submit()?;
+        self.weight_blocks.clear();
         // Preserve indices of resident allocations; release the staging block.
         let stage = self.stage.take().context("missing stage")?;
         let a = &mut self.buffers[stage.index];
         // SAFETY: upload fence is signaled, no later commands use staging.
         unsafe {
             self.gpu.device.destroy_buffer(a.buf.handle, None);
-            self.gpu.device.free_memory(a.memory, None);
+            self.gpu.device.free_memory(a.owned_memory, None);
         }
         a.buf.handle = Default::default();
-        a.memory = Default::default();
+        a.owned_memory = Default::default();
         a.buf.size = 0;
         a.reserved = 0;
         Ok(())
@@ -606,6 +680,31 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weight_block_checks_type_alignment_and_capacity() {
+        let mut block = WeightBlock {
+            memory: vk::DeviceMemory::null(),
+            ty: 1,
+            used: 12,
+        };
+        let mut req = vk::MemoryRequirements {
+            size: WEIGHT_BLOCK - 256,
+            alignment: 256,
+            memory_type_bits: 0b11,
+        };
+        assert!(block.claim(0, req).is_none());
+        req.size += 4;
+        assert!(block.claim(1, req).is_none());
+        assert_eq!(block.used, 12);
+        req.size -= 4;
+        assert_eq!(block.claim(1, req).unwrap().1, 256);
+        assert_eq!(block.used, WEIGHT_BLOCK);
+        req.size = 4;
+        assert!(block.claim(1, req).is_none());
+        assert_eq!(block.used, WEIGHT_BLOCK);
+    }
+
     #[test]
     fn memory_type_respects_bar_capacity_and_mapping_flags() {
         let mut mem = vk::PhysicalDeviceMemoryProperties {

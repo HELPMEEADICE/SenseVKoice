@@ -27,9 +27,14 @@ or mixed FP16 shaders on Intel or NVIDIA hardware. This skips vendor-specific
 tiles and subgroup kernels, so the Intel INT8 option is unavailable. Unset
 the variable to restore normal dispatch.
 
+On NVIDIA, `SVK_DISABLE_COOP=1` selects the earlier FMA projections while
+keeping the NVIDIA attention kernels. Set it before opening the GPU when
+comparing uncollapsed FP16 frame IDs. Cooperative multiply-add can change
+rounding even with FP32 accumulators.
+
 ## Data and synchronization
 
-* Rows are contiguous. Projection weights are K by N. Specialization IDs
+* Projection weights are contiguous K by N. Specialization IDs
   0 and 1 hold K/4 and N/4, and ID 2 selects bias only, bias plus ReLU, or
   rounded output plus FP32 residual. The CTC head pads to 25,056 columns.
   Both diagnostic logits and GPU argmax exclude the last column.
@@ -43,6 +48,21 @@ the variable to restore normal dispatch.
   The FP16 expansion projection interleaves two sums. FFN layer 49 always
   uses FP32. INT8 projection weights use per-column scales and 64-channel
   panels except at the padded CTC width. Activation scales are per frame.
+* Unquantized Intel FP16 expansion and contraction use channel-major
+  groups of four scalars on devices with subgroup FP16. Expansion records
+  four activity bits per vector over each tile of eight frames, reusing
+  the attention context after FSMN. Contraction traverses active channels
+  in order. Zero weights are allowed and the loader rejects nonfinite
+  weights. Keep the separate FP16 store before residual addition.
+  Through 192 frames Intel softmax uses one of six register counts,
+  rounded up to the next multiple of four scores per lane.
+* NVIDIA FP16 projections with at least 16 frames can use
+  `VK_KHR_cooperative_matrix`. The backend checks Vulkan 1.3, the memory
+  model, fixed 32-lane compute subgroups and the 16×8×16 FP16 to FP32
+  operation before enabling it. One subgroup produces 16×16 or 16×32.
+  The last partial group loads the last 16 real frames and masks stores
+  already owned by the preceding group. Keep every lane active for the
+  matrix operations and barriers.
 * The general FP32 modules target Vulkan 1.1. Intel subgroup projections
   require negotiated Vulkan 1.2 and at least eight lanes supporting ballot,
   shuffle and arithmetic operations. INT8 additionally requires Vulkan 1.3
@@ -50,8 +70,12 @@ the variable to restore normal dispatch.
   uses eight-lane normalization for 512-column encoder rows. NVIDIA FP16
   uses 32 lanes on warp-sized subgroups. Keep the reduction tree stable,
   since rounding changes can alter subsequent INT8 scales.
-* A 64 MiB coherent staging buffer feeds device-local weights. The staging
-  allocation retires after the upload fence. Each inference uses one compute
+* A 64 MiB coherent staging buffer feeds device-local weights. During
+  upload, buffers up to 8 MiB can share 16 MiB allocations. Each buffer
+  retains its own handle and descriptor range. First-fit placement checks
+  alignment, memory type and dedicated allocation requirements. Destroy
+  buffers in reverse order so the first buffer releases its block last.
+  The staging allocation retires after the upload fence. Each inference uses one compute
   queue submission and one completion fence. The graph uses pipeline barriers
   between dependent dispatches. No cross-queue handoff is involved.
 * Up to 16 frame lengths share the largest normal recording's allocations.
@@ -76,16 +100,14 @@ $env:VK_LAYER_VALIDATE_SYNC = "1"
 $env:SVK_TEST_GPU = "0"
 $env:SVK_TEST_MODEL_DIR = (Resolve-Path models/sensevoice-small).Path
 $env:SVK_TEST_CMVN = (Resolve-Path scratch/audio/cmvn.f32).Path
-cargo test --release -p sensevkoice-model vulkan:: -- --ignored --nocapture --test-threads=1 --skip intel_signed_projection
+cargo test --release -p sensevkoice-model vulkan:: -- --ignored --nocapture --test-threads=1
 ```
 
-An additional model-independent test selects an Intel device by name and
-compares all outputs against a scalar signed projection. Run it on Intel
-hardware supporting the INT8 path.
-
-```powershell
-cargo test --release -p sensevkoice-model intel_signed_projection -- --ignored --nocapture
-```
+The full command assumes both vendors are available. The Intel signed
+projection, interleaving, sparse FFN and local softmax tests select Intel
+by name. The optimized attention and cooperative projection tests select
+NVIDIA by name. Filter out unavailable hardware tests with `--skip`.
+Only the general tests follow `SVK_TEST_GPU`.
 
 Inspect the layer output even when Rust assertions pass. The hardware tests
 cover partial projection tiles, padding, nonfinite scores, FSMN boundaries,

@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+#include "common.glsl"
+layout(constant_id=0) const uint K=128;
+layout(constant_id=1) const uint N=128;
+layout(constant_id=2) const uint mode=0;
+RO(0,float16_t,a); RO(1,float16_t,b); RO(2,V,bias); RW(3,V,y); RW(4,vec4,res);
+layout(local_size_x=32) in;
+#define MAT_A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<float16_t,gl_ScopeSubgroup,16,8,gl_MatrixUseB>
+#define MAT_C coopmat<float,gl_ScopeSubgroup,16,8,gl_MatrixUseAccumulator>
+// One warp computes a 16-row tile. Each accumulator spans eight columns.
+// K and N use the same vec4 units as gemm.comp, loads are scalar FP16.
+#define COLS (BLOCK*8)
+shared float tile[16*COLS];
+shared V rounded[16*COLS/4];
+void main(){
+    // For a partial tile back up the entire load to the last 16 valid
+    // rows. Only this tile's own rows are committed, including in mode 2.
+    uint start=min(g.y*16,t-16);
+    uint col=g.x*COLS;
+    MAT_C acc[BLOCK];
+    unroll_for(int j=0;j<BLOCK;j++) acc[j]=MAT_C(0.);
+    // Expose independent loads from four consecutive K tiles. Only the
+    // 560-column frontend has a partial group of tiles.
+    for(uint outer=0;outer<K*4;outer+=64){
+        unroll_for(uint u=0;u<4;u++){
+            uint k=outer+u*16;
+            if(K%16!=0 && k>=K*4) break;
+            MAT_A lhs;
+            coopMatLoad(lhs,a,start*K*4+k,K*4,gl_CooperativeMatrixLayoutRowMajor);
+            unroll_for(int j=0;j<BLOCK;j++){
+                MAT_B rhs;
+                coopMatLoad(rhs,b,k*N*4+col+j*8,N*4,gl_CooperativeMatrixLayoutRowMajor);
+                acc[j]=coopMatMulAdd(lhs,rhs,acc[j]);
+            }
+        }
+    }
+    // The subgroup's fragment mapping is opaque. Materialize it once
+    // before vectorized bias, ReLU or rounded residual updates.
+    unroll_for(int j=0;j<BLOCK;j++){
+        coopMatStore(acc[j],tile,j*8,COLS,gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    unroll_for(uint i=0;i<COLS/8;i++){
+        uint v=lane+32*i;
+        uint row=start+v/(COLS/4), c=col/4+v%(COLS/4);
+        if(row>=g.y*16){
+            uint dst=row*N+c;
+            vec4 value=vec4(tile[4*v],tile[4*v+1],tile[4*v+2],tile[4*v+3])+vec4(bias[c]);
+            if(mode==2) rounded[v]=V(value);
+            else y[dst]=V(mode==1?max(value,vec4(0)):value);
+        }
+    }
+    if(mode==2){
+        // Materialize FP16 before adding to the FP32 residual. A register
+        // cast followed immediately by widening can lose the rounding.
+        barrier();
+        unroll_for(uint i=0;i<COLS/8;i++){
+            uint v=lane+32*i;
+            uint row=start+v/(COLS/4), c=col/4+v%(COLS/4);
+            if(row>=g.y*16) res[row*N+c]+=vec4(rounded[v]);
+        }
+    }
+}

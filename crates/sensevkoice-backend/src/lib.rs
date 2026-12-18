@@ -49,12 +49,18 @@ pub struct Gpu {
     pub name: String,
     pub precision: Precision,
     portable: bool,
+    nvidia_coop: bool,
     _instance: Instance,
 }
 impl Gpu {
     /// Diagnostic portable execution preserves device identity and precision.
     pub fn nvidia_tiles(&self) -> bool {
         !self.portable && self.properties.vendor_id == 0x10de
+    }
+
+    /// A 32-lane NVIDIA subgroup can use the enabled FP16 × FP16 → FP32 tile.
+    pub fn nvidia_coop(&self) -> bool {
+        self.nvidia_coop
     }
 
     /// Intel projection modules target Vulkan 1.2 / SPIR-V 1.5. The
@@ -93,7 +99,44 @@ struct Entry {
     min_subgroup_size: u32,
     dot: bool,
     subgroup_f16: bool,
+    matrix_ext: bool,
     properties: vk::PhysicalDeviceProperties,
+}
+
+fn projection_tile(p: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
+    use vk::ComponentTypeKHR as Type;
+    p.scope == vk::ScopeKHR::SUBGROUP
+        && (p.m_size, p.n_size, p.k_size) == (16, 8, 16)
+        && (p.a_type, p.b_type) == (Type::FLOAT16, Type::FLOAT16)
+        && (p.c_type, p.result_type) == (Type::FLOAT32, Type::FLOAT32)
+        && p.saturating_accumulation == vk::FALSE
+}
+
+fn supports_projection_tile(owner: &Instance, e: &Entry) -> bool {
+    if !e.matrix_ext || e.subgroup != 32 || !e.adapter.fp16 {
+        return false;
+    }
+    let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+    let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+    // SAFETY: this device advertised the extension on the live instance. Only
+    // query supported sizes on the selected GPU. Probe errors keep tiled GEMM.
+    unsafe {
+        owner.raw.get_physical_device_features2(
+            e.id,
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut matrix),
+        );
+        owner.raw.get_physical_device_properties2(
+            e.id,
+            &mut vk::PhysicalDeviceProperties2::default().push_next(&mut stages),
+        );
+        matrix.cooperative_matrix != 0
+            && stages
+                .cooperative_matrix_supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && ash::khr::cooperative_matrix::Instance::new(&owner._loader, &owner.raw)
+                .get_physical_device_cooperative_matrix_properties(e.id)
+                .is_ok_and(|tiles| tiles.iter().any(projection_tile))
+    }
 }
 
 fn inventory() -> Result<(Instance, Vec<Entry>)> {
@@ -144,10 +187,13 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
             };
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
             let mut bus = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
-            let pci = i
-                .enumerate_device_extension_properties(id)?
-                .iter()
-                .any(|e| e.extension_name_as_c_str().ok() == Some(ash::ext::pci_bus_info::NAME));
+            let extensions = i.enumerate_device_extension_properties(id)?;
+            let has_extension = |name| {
+                extensions
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str().ok() == Some(name))
+            };
+            let pci = has_extension(ash::ext::pci_bus_info::NAME);
             let mut groups = vk::PhysicalDeviceSubgroupProperties::default();
             let mut control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
@@ -226,6 +272,15 @@ fn inventory() -> Result<(Instance, Vec<Entry>)> {
                 min_subgroup_size: control.min_subgroup_size,
                 subgroup_f16: f12.shader_subgroup_extended_types != 0,
                 dot: f13.shader_integer_dot_product != 0,
+                // SPIR-V 1.6 gives the cooperative shader full subgroups.
+                // glslang emits LocalSizeId, which requires maintenance4.
+                matrix_ext: p.vendor_id == 0x10de
+                    && v >= vk::API_VERSION_1_3
+                    && control.min_subgroup_size == 32
+                    && control.max_subgroup_size == 32
+                    && f12.vulkan_memory_model != 0
+                    && f13.maintenance4 != 0
+                    && has_extension(ash::khr::cooperative_matrix::NAME),
                 properties: p,
             });
         }
@@ -282,25 +337,56 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(e.family)
         .queue_priorities(&priorities)];
-    let mut f11 =
-        vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(e.adapter.fp16);
-    let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-        .shader_float16(e.adapter.fp16)
-        .shader_subgroup_extended_types(e.subgroup_f16);
-    let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(e.dot);
-    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+    let portable = std::env::var_os("SVK_PORTABLE").is_some();
+    // Matrix instructions can round differently from the scalar FMA path.
+    let mut nvidia_coop = !portable
+        && precision == Precision::Fp16
+        && std::env::var_os("SVK_DISABLE_COOP").is_none()
+        && supports_projection_tile(&owner, e);
     let v = owner.version.min(e.properties.api_version);
-    if v >= vk::API_VERSION_1_2 {
-        info = info.push_next(&mut f11).push_next(&mut f12)
-    }
-    if v >= vk::API_VERSION_1_3 {
-        info = info.push_next(&mut f13)
-    }
-    // SAFETY: select from the same live inventory and enable only queried features.
+    let create = |coop| {
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(e.adapter.fp16);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(e.adapter.fp16)
+            .shader_subgroup_extended_types(e.subgroup_f16)
+            .vulkan_memory_model(coop);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .shader_integer_dot_product(e.dot)
+            .maintenance4(coop);
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        if v >= vk::API_VERSION_1_2 {
+            info = info.push_next(&mut f11).push_next(&mut f12)
+        }
+        if v >= vk::API_VERSION_1_3 {
+            info = info.push_next(&mut f13)
+        }
+        let extensions = [ash::khr::cooperative_matrix::NAME.as_ptr()];
+        let mut matrix =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(coop);
+        if coop {
+            info = info
+                .enabled_extension_names(&extensions)
+                .push_next(&mut matrix);
+        }
+        // SAFETY: select from the same live inventory and enable only queried features.
+        unsafe { owner.raw.create_device(e.id, &info, None) }
+    };
+    let device = match create(nvidia_coop) {
+        Err(
+            vk::Result::ERROR_EXTENSION_NOT_PRESENT
+            | vk::Result::ERROR_FEATURE_NOT_PRESENT
+            | vk::Result::ERROR_INITIALIZATION_FAILED,
+        ) if nvidia_coop => {
+            nvidia_coop = false;
+            create(false)?
+        }
+        result => result?,
+    };
+    // SAFETY: the physical device belongs to the same live instance.
     // Queue zero belongs to the requested compute family and stays with the device.
     unsafe {
         let memory = owner.raw.get_physical_device_memory_properties(e.id);
-        let device = owner.raw.create_device(e.id, &info, None)?;
         Ok(Arc::new(Gpu {
             queue: device.get_device_queue(e.family, 0),
             device,
@@ -319,7 +405,8 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
             } else {
                 Precision::Fp32
             },
-            portable: std::env::var_os("SVK_PORTABLE").is_some(),
+            portable,
+            nvidia_coop,
             _instance: owner,
         }))
     }
@@ -327,6 +414,34 @@ pub fn open(device: &Device, precision: Precision) -> Result<Arc<Gpu>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cooperative_projection_requires_exact_tile() {
+        use vk::ComponentTypeKHR as Type;
+        let tile = vk::CooperativeMatrixPropertiesKHR::default()
+            .scope(vk::ScopeKHR::SUBGROUP)
+            .m_size(16)
+            .n_size(8)
+            .k_size(16)
+            .a_type(Type::FLOAT16)
+            .b_type(Type::FLOAT16)
+            .c_type(Type::FLOAT32)
+            .result_type(Type::FLOAT32);
+        assert!(projection_tile(&tile));
+        for other in [
+            tile.scope(vk::ScopeKHR::WORKGROUP),
+            tile.n_size(16),
+            tile.k_size(8),
+            tile.m_size(8),
+            tile.a_type(Type::FLOAT32),
+            tile.b_type(Type::FLOAT32),
+            tile.c_type(Type::FLOAT16),
+            tile.result_type(Type::FLOAT16),
+            tile.saturating_accumulation(true),
+        ] {
+            assert!(!projection_tile(&other));
+        }
+    }
+
     #[test]
     fn invalid_selector() {
         for d in [
