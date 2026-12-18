@@ -36,6 +36,14 @@ void main(){
     // time tiles of one panel before moving to the next 64 columns.
     uint base=(N>512?g.x:g.y)*ROWS;
     uint channel=N>512?g.y*16+lane:gl_GlobalInvocationID.x;
+#elif defined(DIRECT)
+    // Interleave four time tiles per 64-channel weight panel. Swap only
+    // the low two tile bits, leaving incomplete groups in their old order.
+    uvec2 tile=g.xy;
+    if(N%64==0 && (tile.y|3u)<gl_NumWorkGroups.y)
+        tile=(tile&~3u)|(tile.yx&3u);
+    uint base=tile.y*ROWS;
+    uint channel=tile.x*16+lane;
 #else
     uint base=gl_GlobalInvocationID.y*ROWS;
 #define channel gl_GlobalInvocationID.x
@@ -80,6 +88,11 @@ void main(){
             uvec4 pair=u<2?a0:a1;
             uvec2 bits=(u%2==0)?pair.xy:pair.zw;
             V src=V(unpackHalf2x16(bits.x),unpackHalf2x16(bits.y));
+#elif defined(DIRECT)
+            // K and N count vec4s. Norm and FFN expansion store each
+            // channel across time. The first 560-wide input stays row-major.
+            bool interleaved=(K==128 && N>=384) || K==512;
+            V src=a[interleaved ? (h+u)*t+pos/K : pos+h+u];
 #else
             V src=a[pos+h+u];
 #endif
@@ -115,6 +128,11 @@ void main(){
 #else
         vec4 v=vec4(acc[j])+vec4(other[j])+vec4(bias[col]);
 #endif
+#if defined(DIRECT) && !defined(PAIRED)
+        uint dst=mode==1 ? col*t+base+j : (base+j)*N+col;
+        y[dst]=V(mode==1?max(v,vec4(0)):v);
+#else
         y[(base+j)*N+col]=V(mode==1?max(v,vec4(0)):v);
+#endif
     }
 }

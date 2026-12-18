@@ -282,7 +282,7 @@ impl Encoder {
         scores.size = 16 * t as u64 * t as u64;
         let att = alloc(rt, 2048, false)?;
         let context = alloc(rt, 2048, false)?;
-        let memory = alloc(rt, 2048, false)?;
+        let memory = trace.then(|| alloc(rt, 2048, false)).transpose()?;
         let wide = alloc(rt, 8192, false)?;
         let quant = if self.int8 {
             Some([alloc(rt, 2048, false)?, alloc(rt, 4, false)?])
@@ -306,6 +306,8 @@ impl Encoder {
             subgroup: self.subgroup,
             quant,
         };
+        // Only unquantized Intel FP16 projections read channel-major activations.
+        let interleave = self.subgroup && rt.gpu.subgroup_f16;
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
@@ -335,13 +337,18 @@ impl Encoder {
                     spv!("norm", h)
                 },
                 [0; 3],
-                [t, b.qkv.k / 4, 0],
+                [
+                    t,
+                    b.qkv.k / 4,
+                    u32::from(interleave && i > 0 && b.qkv.scale.is_none()),
+                ],
                 grid,
                 &[src, b.first[0], b.first[1], normed],
             )?;
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
             let intel_attention = rt.gpu.supports_intel_subgroups();
-            let short = warp && h && t <= 128;
+            let short = warp && h && t <= 192;
+            let medium = short && t > 128;
             if short && t <= 32 {
                 rt.dispatch(
                     "short_attention",
@@ -390,10 +397,16 @@ impl Encoder {
                 } else {
                     rt.dispatch(
                         "softmax_av",
-                        if warp { spv!("warp", h) } else { spv!("av", h) },
+                        if medium {
+                            spv!("nv_medium")
+                        } else if warp {
+                            spv!("warp", h)
+                        } else {
+                            spv!("av", h)
+                        },
                         // Preserve every key. Bucket the shared softmax row so short
                         // utterances can keep more warps resident on the SM.
-                        if warp {
+                        if warp && !medium {
                             [t.next_power_of_two().max(128), 0, 0]
                         } else {
                             [0; 3]
@@ -406,15 +419,27 @@ impl Encoder {
             }
             linear.run(rt, "output", att, &b.out, context, None)?;
             capture(rt, format!("attention{i}"), context, h)?;
-            rt.dispatch(
-                "fsmn",
-                spv!("fsmn", h),
-                [0; 3],
-                params,
-                grid,
-                &[qkv, b.taps, context, dst, memory],
-            )?;
-            capture(rt, format!("fsmn{i}"), memory, false)?;
+            // Only diagnostics consume the separate FP32 convolution result.
+            if let Some(memory) = memory {
+                rt.dispatch(
+                    "fsmn",
+                    spv!("fsmn", h),
+                    [0; 3],
+                    params,
+                    grid,
+                    &[qkv, b.taps, context, dst, memory],
+                )?;
+                capture(rt, format!("fsmn{i}"), memory, false)?;
+            } else {
+                rt.dispatch(
+                    "fsmn",
+                    spv!("fsmn_residual", h),
+                    [0; 3],
+                    params,
+                    grid,
+                    &[qkv, b.taps, context, dst],
+                )?;
+            }
             rt.dispatch(
                 "norm2",
                 if self.subgroup {
@@ -425,7 +450,11 @@ impl Encoder {
                     spv!("norm", b.up.h)
                 },
                 [0; 3],
-                [t, 128, 0],
+                [
+                    t,
+                    128,
+                    u32::from(interleave && b.up.h && b.up.scale.is_none()),
+                ],
                 grid,
                 &[dst, b.second[0], b.second[1], normed],
             )?;
@@ -674,9 +703,9 @@ impl Linear {
             rt.dispatch(
                 label,
                 if narrow_sg && rt.gpu.subgroup_f16 {
-                    // Short projections have too few workgroups to hide
-                    // the register cost of the paired 128-bit loads.
-                    if t <= 96 {
+                    // QKV and both FFN stages use the compact channel-major
+                    // kernel. Only attention output can use paired row loads.
+                    if t <= 96 || p.n != 512 || p.k != 512 {
                         spv!("compact")
                     } else {
                         spv!("direct")
@@ -692,8 +721,12 @@ impl Linear {
                 &[x, p.w, p.b, y],
             )?;
         } else {
+            // At 81..=104 frames the wide projections have only 6-7 row
+            // groups. Eight-row tiles improve occupancy here, but repeat
+            // weight loads on longer sequences. Keep 16 rows for the CTC.
+            let short_fp16 = p.h && (t <= 32 || (81..=104).contains(&t));
             let narrow = rt.gpu.nvidia_tiles()
-                && (p.n == 512 || (p.h && t <= 32 && p.n <= 2048))
+                && (p.n == 512 || (short_fp16 && p.n <= 2048))
                 && p.k.is_multiple_of(32)
                 && rt.gpu.properties.limits.max_compute_shared_memory_size >= 18432;
             rt.dispatch(

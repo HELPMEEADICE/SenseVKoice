@@ -40,6 +40,13 @@ void main(){
     float inv=inversesqrt(reduce(partial)/512.+1e-5);
     unroll_for(uint i=0;i<COUNT;i++){
         uint ch=gl_SubgroupInvocationID+LANES*i;
+#if LANES == 8 && defined(HALF)
+        uint dst=base+LANES*i;
+        // Stage vec4 channels across time for the next subgroup broadcast.
+        if(flags!=0) dst=ch*t+g.x;
+        y[dst]=V(src[i]*inv*w[ch]+b[ch]);
+#else
         y[base+LANES*i]=V(src[i]*inv*w[ch]+b[ch]);
+#endif
     }
 }

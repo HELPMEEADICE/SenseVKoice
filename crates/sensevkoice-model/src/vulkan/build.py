@@ -20,6 +20,7 @@ def compile_shader(name, source, *defines):
 for suffix, defs in [("32", []), ("16", ["HALF"])]:
     for name in ["qk", "av", "norm", "fsmn", "top", "add"]:
         compile_shader(name + suffix, name, *defs)
+    compile_shader("fsmn_residual" + suffix, "fsmn", *defs, "RESIDUAL_ONLY")
     compile_shader("warp" + suffix, "av", *defs, "WARP")
     compile_shader("gemm" + suffix, "gemm", *defs, "ROWS=4")
     compile_shader("nv" + suffix, "gemm", *defs, "ROWS=2")
@@ -43,3 +44,4 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
 
 compile_shader("nv_short", "nv_short", "HALF")
 compile_shader("nv_tiny", "nv_tiny", "HALF")
+compile_shader("nv_medium", "nv_medium", "HALF")

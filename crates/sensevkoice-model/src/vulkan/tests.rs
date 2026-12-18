@@ -30,6 +30,13 @@ fn partial_projection_tiles() -> Result<()> {
             (512, 25056),
         ] {
             vulkan_gemm(gpu.clone(), 17, k, n, 2)?;
+            if gpu.precision == Precision::Fp16 && k == 512 && matches!(n, 512 | 1536 | 2048) {
+                // NVIDIA switches tile height at 81/105. Intel attention
+                // output switches from compact to paired loads at 97.
+                for t in [80, 81, 96, 97, 104, 105] {
+                    vulkan_gemm(gpu.clone(), t, k, n, 1)?;
+                }
+            }
         }
         Ok(())
     })
@@ -130,6 +137,22 @@ fn fsmn_edges_and_residual() -> Result<()> {
         rt.submit()?;
         let actual = read_float(&rt, x, false)?;
         let memory = read_float(&rt, memory, false)?;
+
+        // Replay without the diagnostic binding and compare every residual.
+        rt.write(x, 0, bytemuck::cast_slice(&vec![2f32; t * 512]))?;
+        rt.begin(false)?;
+        rt.dispatch(
+            "fsmn",
+            spv!("fsmn_residual", h),
+            [0; 3],
+            [t as u32, 0, 0],
+            [t as u32, 1, 1],
+            &[qkv, taps, context, x],
+        )?;
+        rt.finish()?;
+        rt.submit()?;
+        assert_eq!(read_float(&rt, x, false)?, actual);
+
         for i in 0..t {
             let expected = i
                 + (0..11)
@@ -325,14 +348,16 @@ fn intel_signed_projection() -> Result<()> {
 
 #[test]
 #[ignore = "requires NVIDIA subgroup operations and FP16"]
-fn tiny_attention_matches_two_dispatches() -> Result<()> {
+fn optimized_attention_matches_reference() -> Result<()> {
     let gpu = sensevkoice_backend::open(&Device::Named("NVIDIA".into()), Precision::Fp16)?;
     ensure!(
         gpu.precision == Precision::Fp16 && gpu.nvidia_tiles() && gpu.subgroup == 32,
         "NVIDIA FP16 warp required"
     );
     let mut rt = Runtime::new(gpu)?;
-    for t in [5u32, 16, 21, 31, 32] {
+    for t in [5u32, 16, 21, 31, 32, 129, 159, 160, 171, 191, 192] {
+        let medium = t > 128;
+        let tile = if medium { 16 } else { 8 };
         let bits: Vec<_> = (0..t * 1536)
             .map(|i| f16::from_f32(((i * 37 % 239) as f32 - 119.) / 128.).to_bits())
             .collect();
@@ -346,34 +371,114 @@ fn tiny_attention_matches_two_dispatches() -> Result<()> {
         let params = [t, 0, 0];
         rt.dispatch(
             "qk",
-            spv!("nv_short"),
+            if medium {
+                spv!("qk16")
+            } else {
+                spv!("nv_short")
+            },
             [0; 3],
             params,
-            [t.div_ceil(8), t.div_ceil(8), 4],
+            [t.div_ceil(tile), t.div_ceil(tile), 4],
             &[input, scores],
         )?;
         rt.dispatch(
             "softmax_av",
             spv!("warp16"),
-            [128, 0, 0],
+            [if medium { 256 } else { 128 }, 0, 0],
             params,
             [4, t, 1],
             &[input, scores, expected],
         )?;
-        rt.dispatch(
-            "short_attention",
-            spv!("nv_tiny"),
-            [0; 3],
-            params,
-            [4, t, 1],
-            &[input, fused],
-        )?;
+        if medium {
+            rt.dispatch(
+                "qk",
+                spv!("nv_short"),
+                [0; 3],
+                params,
+                [t.div_ceil(8), t.div_ceil(8), 4],
+                &[input, scores],
+            )?;
+            rt.dispatch(
+                "softmax_av",
+                spv!("nv_medium"),
+                [0; 3],
+                params,
+                [4, t, 1],
+                &[input, scores, fused],
+            )?;
+        } else {
+            rt.dispatch(
+                "short_attention",
+                spv!("nv_tiny"),
+                [0; 3],
+                params,
+                [4, t, 1],
+                &[input, fused],
+            )?;
+        }
         rt.finish()?;
         rt.submit()?;
         let reference = rt.read(expected, bytes as usize)?;
         let actual = rt.read(fused, bytes as usize)?;
         let first = actual.iter().zip(&reference).position(|(a, b)| a != b);
         ensure!(first.is_none(), "T={t} mismatch at byte {first:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Intel FP16 subgroups"]
+fn interleaved_projections_match_row_major() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
+    ensure!(intel(&gpu) && gpu.subgroup_f16, "Intel FP16 required");
+    let mut rt = Runtime::new(gpu)?;
+    let t = 17usize;
+    for (k, n) in [(512usize, 1536usize), (512, 2048), (2048, 512)] {
+        let values = |len: usize| {
+            (0..len)
+                .map(|i| f16::from_f32(((i * 37 % 239) as f32 - 119.) / 512.).to_bits())
+                .collect::<Vec<_>>()
+        };
+        let input = values(t * k);
+        let mut packed = vec![0u16; t * k];
+        for (i, x) in input.chunks_exact(4).enumerate() {
+            let j = (i % (k / 4) * t + i / (k / 4)) * 4;
+            packed[j..j + 4].copy_from_slice(x);
+        }
+        rt.start_upload()?;
+        let a = rt.upload(bytemuck::cast_slice(&input))?;
+        let b = rt.upload(bytemuck::cast_slice(&packed))?;
+        let w = rt.upload(bytemuck::cast_slice(&values(k * n)))?;
+        let bias = rt.upload(bytemuck::cast_slice(&values(n)))?;
+        rt.end_upload()?;
+        let size = (t * n * 2) as u64;
+        let expected = rt.alloc(size, true)?;
+        let actual = rt.alloc(size, true)?;
+        rt.begin(false)?;
+        let spec = [k as u32 / 4, n as u32 / 4, u32::from(n == 2048)];
+        let grid = [n as u32 / 64, t.div_ceil(8) as u32, 1];
+        for (shader, x, y) in [(spv!("direct"), a, expected), (spv!("compact"), b, actual)] {
+            rt.dispatch(
+                "projection",
+                shader,
+                spec,
+                [t as u32, 0, 0],
+                grid,
+                &[x, w, bias, y],
+            )?;
+        }
+        rt.finish()?;
+        rt.submit()?;
+        let lhs = rt.read(expected, size as usize)?;
+        let rhs = rt.read(actual, size as usize)?;
+        for (i, x) in lhs.chunks_exact(8).enumerate() {
+            let j = if n == 2048 {
+                i % (n / 4) * t + i / (n / 4)
+            } else {
+                i
+            };
+            assert_eq!(x, &rhs[j * 8..j * 8 + 8], "{k}x{n} vector {i}");
+        }
     }
     Ok(())
 }

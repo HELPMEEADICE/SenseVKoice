@@ -30,6 +30,7 @@ pub(super) struct Runtime {
     fence: vk::Fence,
     cache: vk::PipelineCache,
     descriptors: vk::DescriptorPool,
+    spare_sets: Vec<vk::DescriptorSet>,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     query: vk::QueryPool,
@@ -112,6 +113,7 @@ impl Runtime {
             fence: Default::default(),
             cache: Default::default(),
             descriptors: Default::default(),
+            spare_sets: Vec::new(),
             layout: Default::default(),
             set_layout: Default::default(),
             query: Default::default(),
@@ -346,6 +348,7 @@ impl Runtime {
         unsafe {
             if slot == 0 {
                 d.reset_command_pool(self.pool, Default::default())?;
+                self.spare_sets.clear();
                 d.reset_descriptor_pool(self.descriptors, Default::default())?;
             }
             d.begin_command_buffer(self.cmd, &Default::default())?;
@@ -535,34 +538,32 @@ impl Runtime {
                 .all(|b| b.size <= limits.max_storage_buffer_range as u64),
             "storage range too large"
         );
-        let infos: Vec<_> = buffers
-            .iter()
-            .map(|b| {
-                vk::DescriptorBufferInfo::default()
-                    .buffer(b.handle)
-                    .range(b.size)
-            })
-            .collect();
-        // SAFETY: the descriptor layout matches all statically used bindings;
-        // all bound allocations stay resident until the recording is retired.
+        let mut infos = [vk::DescriptorBufferInfo::default(); BINDINGS as usize];
+        let mut writes = [vk::WriteDescriptorSet::default(); BINDINGS as usize];
+        // SAFETY: each recording consumes at most SETS descriptors. The batch
+        // divides SETS and unused sets survive until the pool is reset.
         unsafe {
-            let set = d.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(self.descriptors)
-                    .set_layouts(&[self.set_layout]),
-            )?[0];
-            let writes: Vec<_> = infos
-                .iter()
-                .enumerate()
-                .map(|(i, b)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(i as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(std::slice::from_ref(b))
-                })
-                .collect();
-            d.update_descriptor_sets(&writes, &[]);
+            const BATCH: usize = 64;
+            const { assert!((SETS as usize).is_multiple_of(BATCH)) };
+            if self.spare_sets.is_empty() {
+                self.spare_sets = d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.descriptors)
+                        .set_layouts(&[self.set_layout; BATCH]),
+                )?;
+            }
+            let set = self.spare_sets.pop().context("empty descriptor batch")?;
+            for (i, (info, b)) in infos.iter_mut().zip(buffers).enumerate() {
+                *info = vk::DescriptorBufferInfo::default()
+                    .buffer(b.handle)
+                    .range(b.size);
+                writes[i] = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info));
+            }
+            d.update_descriptor_sets(&writes[..buffers.len()], &[]);
             let bind = vk::PipelineBindPoint::COMPUTE;
             d.cmd_bind_pipeline(self.cmd, bind, pipeline);
             d.cmd_bind_descriptor_sets(self.cmd, bind, self.layout, 0, &[set], &[]);
