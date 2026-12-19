@@ -19,36 +19,29 @@ fn read<R: std::io::Read>(mut wav: hound::WavReader<R>) -> Result<Vec<f32>> {
     let spec = wav.spec();
     let channels = spec.channels as usize;
     ensure!(channels > 0, "no WAV channels");
+    let count = wav.len() as usize;
+    ensure!(count.is_multiple_of(channels), "partial WAV frame");
+    // Let hound validate the container width (including extensible WAV)
+    // on the first sample before decoding little-endian blocks directly.
     let mut samples = match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Float, 32) => {
-            wav.samples::<f32>().collect::<hound::Result<Vec<_>>>()?
+            let first = wav.samples::<f32>().next().context("empty PCM")??;
+            read_blocks(wav.into_inner(), count, channels, first, f32::from_le_bytes)?
         }
         (hound::SampleFormat::Int, 16) => {
-            // Have hound check the container width (including extensible WAV)
-            // before decoding the remaining little-endian PCM in bulk.
-            let count = wav.len() as usize;
             let first = wav.samples::<i16>().next().context("empty PCM")??;
-            let mut reader = wav.into_inner();
-            let mut samples = Vec::with_capacity(count.min(RATE * 60));
-            samples.push(first as f32 / 32768.);
-            let mut bytes = [0; 16384];
-            while samples.len() < count {
-                let n = (count - samples.len()).min(bytes.len() / 2);
-                let data = &mut bytes[..2 * n];
-                reader.read_exact(data)?;
-                samples.extend(
-                    data.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.),
-                );
-            }
-            samples
+            read_blocks(
+                wav.into_inner(),
+                count,
+                channels,
+                first as f32 / 32768.,
+                |b| i16::from_le_bytes(b) as f32 / 32768.,
+            )?
         }
         _ => anyhow::bail!("expected i16 or f32 WAV, got {spec:?}"),
     };
-    ensure!(samples.len().is_multiple_of(channels), "partial WAV frame");
-    if channels > 1 {
+    // Stereo is mixed while reading. Larger channel counts can span blocks.
+    if channels > 2 {
         let n = samples.len() / channels;
         for i in 0..n {
             samples[i] = samples[i * channels..(i + 1) * channels]
@@ -63,6 +56,45 @@ fn read<R: std::io::Read>(mut wav: hound::WavReader<R>) -> Result<Vec<f32>> {
         return Ok(samples);
     }
     resample(&samples, spec.sample_rate)
+}
+
+fn read_blocks<const WIDTH: usize>(
+    mut reader: impl std::io::Read,
+    count: usize,
+    channels: usize,
+    first: f32,
+    decode: impl Fn([u8; WIDTH]) -> f32,
+) -> Result<Vec<f32>> {
+    let stereo = channels == 2;
+    let count = if stereo { count / 2 } else { count };
+    let mut samples = Vec::with_capacity(count.min(RATE * 60));
+    if stereo {
+        let mut second = [0; WIDTH];
+        reader.read_exact(&mut second)?;
+        samples.push((first + decode(second)) * 0.5);
+    } else {
+        samples.push(first);
+    }
+    let mut bytes = [0; 16384];
+    let stride = if stereo { 2 * WIDTH } else { WIDTH };
+    while samples.len() < count {
+        let n = (count - samples.len()).min(bytes.len() / stride);
+        let data = &mut bytes[..stride * n];
+        reader.read_exact(data)?;
+        let words = data.as_chunks::<WIDTH>().0;
+        if stereo {
+            samples.extend(
+                words
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| (decode(l) + decode(r)) * 0.5),
+            );
+        } else {
+            samples.extend(words.iter().copied().map(&decode));
+        }
+    }
+    Ok(samples)
 }
 
 fn validate(pcm: &[f32]) -> Result<()> {
@@ -191,6 +223,36 @@ mod tests {
         assert_eq!(read(hound::WavReader::new(bytes)?)?, [-0.5]);
         Ok(())
     }
+    #[test]
+    fn float_stereo_blocks() -> Result<()> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut bytes,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: RATE as u32,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )?;
+        let mut expected = Vec::new();
+        for i in 0..4100 {
+            let left = (i % 37) as f32 / 37.;
+            let right = -(i % 83) as f32 / 83.;
+            writer.write_sample(left)?;
+            writer.write_sample(right)?;
+            expected.push((left + right) / 2.);
+        }
+        writer.finalize()?;
+        let mut data = bytes.into_inner();
+        assert_eq!(read(hound::WavReader::new(&data[..])?)?, expected);
+        let last = data.len() - 4;
+        assert!(read(hound::WavReader::new(&data[..last])?).is_err());
+        data[last..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(read(hound::WavReader::new(&data[..])?).is_err());
+        Ok(())
+    }
+
     #[test]
     fn long_audio() -> Result<()> {
         let mut pcm = vec![1.; RATE * 120];
