@@ -110,10 +110,20 @@ impl Reader {
         file.read_exact(out)?;
         Ok(())
     }
-    fn raw(&self, key: &str, shape: &[usize]) -> Result<(Vec<u8>, Dtype)> {
+    fn raw<'a>(
+        &self,
+        key: &str,
+        shape: &[usize],
+        buf: &'a mut Vec<u8>,
+    ) -> Result<(&'a [u8], Dtype)> {
         let (dtype, lo, len) = self.tensor(key, shape)?;
-        let mut raw = vec![0; len];
-        self.read(lo, &mut raw)?;
+        // Reuse initialized storage across differently sized projections. Only
+        // expose the current tensor, never the stale tail of a larger one.
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        let raw = &mut buf[..len];
+        self.read(lo, raw)?;
         let finite = if dtype == Dtype::F16 {
             raw.as_chunks::<2>().0.iter().fold(true, |ok, &b| {
                 ok & (u16::from_le_bytes(b) & 0x7c00 != 0x7c00)
@@ -154,7 +164,8 @@ impl Reader {
             self.read_f32(key, lo, len, &mut out)?;
             return Ok(out);
         }
-        let (bytes, _) = self.raw(key, shape)?;
+        let mut buf = Vec::new();
+        let (bytes, _) = self.raw(key, shape, &mut buf)?;
         Ok(bytes
             .as_chunks::<2>()
             .0
@@ -425,7 +436,7 @@ mod tests {
         assert!(reader.values("0", &[2]).is_err());
         assert!(reader.values("absent", &[1]).is_err());
         assert!(reader.values("916", &[1]).is_err());
-        assert!(reader.raw("916", &[1]).is_err());
+        assert!(reader.raw("916", &[1], &mut Vec::new()).is_err());
         std::fs::write(&half, build(true, "wrong")?)?;
         assert!(Reader::open(&dir, true).is_err());
         std::fs::write(&half, build(true, "sensevkoice-v1-fp16")?)?;

@@ -632,11 +632,13 @@ impl Runtime {
             const { assert!((SETS as usize).is_multiple_of(BATCH)) };
             let sets = &mut self.sets[self.recent[0]];
             if sets.len() == self.labels.len() {
-                sets.extend(d.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.descriptors)
-                        .set_layouts(&[self.set_layout; BATCH]),
-                )?);
+                sets.extend(
+                    d.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(self.descriptors)
+                            .set_layouts(&[self.set_layout; BATCH]),
+                    )?,
+                );
             }
             let set = sets[self.labels.len()];
             for (i, (info, b)) in infos.iter_mut().zip(buffers).enumerate() {

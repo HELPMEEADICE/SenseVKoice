@@ -65,34 +65,64 @@ pub(super) struct Encoder {
     pub(super) subgroup: bool,
     pub(super) int8: bool,
 }
-fn param(r: &Reader, name: &str, shape: &[usize], h: bool) -> Result<Vec<u8>> {
-    let (mut raw, ty) = r.raw(name, shape)?;
-    if h && ty == Dtype::F32 {
-        let mut dst = vec![f16::ZERO; raw.len() / 4];
-        dst.convert_from_f32_slice(
-            bytemuck::try_cast_slice(&raw).map_err(|_| anyhow::anyhow!("unaligned checkpoint"))?,
-        );
-        raw = bytemuck::cast_slice(dst.reinterpret_cast()).to_vec();
-    } else {
-        ensure!(h || ty == Dtype::F32, "unexpected half precision {name}");
-    }
-    if shape.last() == Some(&VOCAB) {
-        let size = if h { 2 } else { 4 };
-        let mut padded = vec![0; raw.len() / VOCAB * (VOCAB + 1)];
-        for (src, dst) in raw
-            .chunks_exact(VOCAB * size)
-            .zip(padded.chunks_exact_mut((VOCAB + 1) * size))
-        {
-            dst[..src.len()].copy_from_slice(src);
-        }
-        raw = padded;
-    }
-    Ok(raw)
+struct Parameters<'a> {
+    reader: &'a Reader,
+    buf: Vec<u8>,
 }
-fn norm(rt: &mut Runtime, r: &Reader, key: &str, n: usize) -> Result<Pair> {
+
+impl Parameters<'_> {
+    fn get(&mut self, name: &str, shape: &[usize], h: bool) -> Result<&[u8]> {
+        let size = if h { 2 } else { 4 };
+        let vocab = shape.last() == Some(&VOCAB);
+        if vocab {
+            // Include the extra CTC column before reading the largest tensor.
+            let rows = shape[..shape.len() - 1].iter().product::<usize>();
+            let padded = rows * (VOCAB + 1) * size;
+            self.buf
+                .reserve_exact(padded.saturating_sub(self.buf.len()));
+        }
+        let (raw, ty) = self.reader.raw(name, shape, &mut self.buf)?;
+        let mut len = raw.len();
+        if h && ty == Dtype::F32 {
+            let mut dst = vec![f16::ZERO; raw.len() / 4];
+            dst.convert_from_f32_slice(
+                bytemuck::try_cast_slice(raw)
+                    .map_err(|_| anyhow::anyhow!("unaligned checkpoint"))?,
+            );
+            len /= 2;
+            self.buf[..len].copy_from_slice(bytemuck::cast_slice(dst.reinterpret_cast()));
+        } else {
+            ensure!(h || ty == Dtype::F32, "unexpected half precision {name}");
+        }
+        if vocab {
+            len = pad_vocab(&mut self.buf, len, size);
+        }
+        Ok(&self.buf[..len])
+    }
+}
+
+fn pad_vocab(buf: &mut Vec<u8>, len: usize, size: usize) -> usize {
+    let width = VOCAB * size;
+    let rows = len / width;
+    let padded = len + rows * size;
+    if buf.len() < padded {
+        buf.resize(padded, 0);
+    }
+    // Expand in reverse so the extra zero in each row never overwrites
+    // unread weights. A reused scratch buffer can contain a nonzero tail.
+    for i in (0..rows).rev() {
+        let start = i * width;
+        let dst = start + i * size;
+        buf.copy_within(start..start + width, dst);
+        buf[dst + width..dst + width + size].fill(0);
+    }
+    padded
+}
+
+fn norm(rt: &mut Runtime, r: &mut Parameters<'_>, key: &str, n: usize) -> Result<Pair> {
     Ok([
-        rt.upload(&param(r, &format!("{key}.weight"), &[n], false)?)?,
-        rt.upload(&param(r, &format!("{key}.bias"), &[n], false)?)?,
+        rt.upload(r.get(&format!("{key}.weight"), &[n], false)?)?,
+        rt.upload(r.get(&format!("{key}.bias"), &[n], false)?)?,
     ])
 }
 /// Convert staged half weights into per-channel signed byte panels.
@@ -139,21 +169,21 @@ fn upload_weights(rt: &mut Runtime, raw: &[u8], k: usize, n: usize, half: bool) 
 }
 fn projection(
     rt: &mut Runtime,
-    r: &Reader,
+    r: &mut Parameters<'_>,
     key: &str,
     k: usize,
     n: usize,
     h: bool,
     int8: bool,
 ) -> Result<Projection> {
-    let raw = param(r, &format!("{key}.weight"), &[k, n], h)?;
-    let b = rt.upload(&param(r, &format!("{key}.bias"), &[n], h)?)?;
+    let b = rt.upload(r.get(&format!("{key}.bias"), &[n], h)?)?;
+    let raw = r.get(&format!("{key}.weight"), &[k, n], h)?;
     let n = n.next_multiple_of(4);
     let (w, scale) = if int8 {
-        let (w, scale) = pack(rt, &raw, k, n)?;
+        let (w, scale) = pack(rt, raw, k, n)?;
         (w, Some(scale))
     } else {
-        (upload_weights(rt, &raw, k, n, h)?, None)
+        (upload_weights(rt, raw, k, n, h)?, None)
     };
     Ok(Projection {
         w,
@@ -179,6 +209,10 @@ impl Encoder {
         );
         let mut rt = Runtime::new(gpu)?;
         rt.start_upload()?;
+        let r = &mut Parameters {
+            reader: r,
+            buf: Vec::new(),
+        };
         let mut layers = Vec::with_capacity(70);
         for i in 0..70 {
             let p = match i {
@@ -209,8 +243,7 @@ impl Encoder {
                     h,
                     q,
                 )?,
-                taps: rt.upload(&param(
-                    r,
+                taps: rt.upload(r.get(
                     &format!("{p}.self_attn.fsmn_block.weight"),
                     &[11, 512],
                     h,

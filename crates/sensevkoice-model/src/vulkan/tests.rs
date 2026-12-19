@@ -3,6 +3,27 @@
 use super::*;
 use sensevkoice_core::Device;
 
+#[test]
+fn ctc_padding_preserves_each_row_and_clears_stale_bytes() {
+    for size in [2, 4] {
+        for rows in [1, 5] {
+            let width = VOCAB * size;
+            let len = width * rows;
+            let mut buf: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let src = buf.clone();
+            if rows == 1 {
+                buf.resize(len + 100, 255);
+            }
+            let used = pad_vocab(&mut buf, len, size);
+            assert_eq!(used, rows * (width + size));
+            for (i, row) in buf[..used].chunks_exact(width + size).enumerate() {
+                assert_eq!(&row[..width], &src[i * width..(i + 1) * width]);
+                assert!(row[width..].iter().all(|&x| x == 0));
+            }
+        }
+    }
+}
+
 fn for_device(mut check: impl FnMut(Arc<Gpu>) -> Result<()>) -> Result<()> {
     let index = std::env::var("SVK_TEST_GPU")
         .unwrap_or_else(|_| "0".to_owned())
