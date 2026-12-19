@@ -46,7 +46,8 @@ impl WeightBlock {
 }
 
 type Key = (&'static str, [u32; 3]);
-pub(super) type Job = ((&'static str, &'static [u8]), [u32; 3]);
+pub(super) type Shader = (&'static str, &'static [u8]);
+pub(super) type Job = (Shader, [u32; 3]);
 struct Pipeline {
     gpu: Arc<Gpu>,
     handle: vk::Pipeline,
@@ -613,6 +614,24 @@ impl Runtime {
         });
         self.pipelines.extend(batches.into_iter().flatten());
         result
+    }
+    /// Compile the two wide projections on workers while this thread
+    /// creates attention. No worker is needed on a repeated shape.
+    pub(super) fn prepare_shape(&mut self, projections: [Job; 2], attention: Job) -> Result<()> {
+        if self.store.as_ref().is_some_and(|s| s.restored())
+            || projections
+                .iter()
+                .all(|&((name, _), spec)| self.pipelines.contains_key(&(name, spec)))
+        {
+            return Ok(());
+        }
+        let ((name, code), spec) = attention;
+        // SAFETY: pipeline() adds a handle to the map and leaves the
+        // device, cache and layout intact until both workers have joined.
+        unsafe {
+            self.with_precompile(&projections, |rt| rt.pipeline((name, spec), code))?;
+        }
+        Ok(())
     }
     fn pipeline(&mut self, key: Key, code: &[u8]) -> Result<vk::Pipeline> {
         if let Some(p) = self.pipelines.get(&key) {

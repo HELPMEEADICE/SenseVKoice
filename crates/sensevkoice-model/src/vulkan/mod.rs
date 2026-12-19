@@ -250,6 +250,23 @@ fn nvidia_pipelines(gpu: &Gpu) -> Vec<runtime::Job> {
     }
     jobs
 }
+// A full warp spans 128 columns. Double the tile height once there are
+// enough rows to keep the GPU busy while reusing each weight twice.
+fn nvidia_wide(gpu: &Gpu, t: u32) -> Option<(runtime::Shader, u32)> {
+    if !gpu.nvidia_tiles()
+        || gpu.precision != Precision::Fp32
+        || t <= 32
+        || gpu.properties.limits.max_compute_shared_memory_size < 36 * 1024
+    {
+        return None;
+    }
+    Some(if t <= 112 {
+        (spv!("nv_fp32_128x16"), 16)
+    } else {
+        (spv!("nv_fp32_128x32"), 32)
+    })
+}
+
 impl Encoder {
     pub(super) fn load(r: &Reader, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         let h = gpu.precision == Precision::Fp16;
@@ -419,6 +436,15 @@ impl Encoder {
         // Leave the first 560-wide input and mixed precision overrides alone.
         let intel_norm = self.subgroup || intel_fp32;
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
+        // Only now is the real utterance length known. Compile this tile
+        // height and attention bucket, without guessing a default length.
+        let attention_bucket = [t.next_power_of_two().max(128), 0, 0];
+        if warp && let Some((shader, _)) = nvidia_wide(&rt.gpu, t) {
+            rt.prepare_shape(
+                [(shader, [128, 384, 0]), (shader, [128, 512, 1])],
+                (spv!("warp32"), attention_bucket),
+            )?;
+        }
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
@@ -516,7 +542,7 @@ impl Encoder {
                         // Preserve every key. Bucket the shared softmax row so short
                         // utterances can keep more warps resident on the SM.
                         if warp && !medium {
-                            [t.next_power_of_two().max(128), 0, 0]
+                            attention_bucket
                         } else {
                             [0; 3]
                         },
@@ -935,21 +961,10 @@ impl Linear {
                 [p.n / cols, t.div_ceil(16), 1],
                 &[x, p.w, p.b, y, residual.unwrap_or(x)],
             )?;
-        } else if rt.gpu.nvidia_tiles()
-            && rt.gpu.precision == Precision::Fp32
-            && p.k == 512
+        } else if p.k == 512
             && matches!(p.n, 1536 | 2048)
-            && t > 32
-            && rt.gpu.properties.limits.max_compute_shared_memory_size >= 36 * 1024
+            && let Some((shader, rows)) = nvidia_wide(&rt.gpu, t)
         {
-            // A full warp spans 128 columns, with no duplicated reads of
-            // the input row. Double the tile height once there are enough
-            // rows to keep the GPU busy while reusing each weight twice.
-            let (shader, rows) = if t <= 112 {
-                (spv!("nv_fp32_128x16"), 16)
-            } else {
-                (spv!("nv_fp32_128x32"), 32)
-            };
             rt.dispatch(
                 label,
                 shader,
