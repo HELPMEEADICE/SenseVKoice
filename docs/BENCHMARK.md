@@ -1,6 +1,8 @@
 # CPU 与 Vulkan 实测
 
-最新结果见 [CPU 稀疏下投影、NVIDIA 权重布局与音频前端实测](performance/inference/README.md)，包含逐次交替测量、尾延迟复测、模型加载和逐帧对照。此前的结果见 [Intel 稀疏 FFN 与 NVIDIA 协作矩阵](performance/VULKAN-PROJECTIONS.md)、[原生版本验收](performance/native/RESULTS.md)、[双设备基准](performance/VULKAN-AB.md)和[投影与注意力复测](performance/VULKAN-LAYOUT.md)。以下保留历史记录。
+最新结果见 [Intel 核显、NVIDIA 默认 FP32 与 10 秒尾延迟](performance/gpu-fp32/README.md)，包含 120 对常驻测试、反向加载复测和 GPU 分段诊断。
+
+上一轮的模型加载、CPU 与音频处理结果见 [CPU 稀疏下投影、NVIDIA 权重布局与音频前端实测](performance/inference/README.md)。此前的结果见 [Intel 稀疏 FFN 与 NVIDIA 协作矩阵](performance/VULKAN-PROJECTIONS.md)、[原生版本验收](performance/native/RESULTS.md)、[双设备基准](performance/VULKAN-AB.md)和[投影与注意力复测](performance/VULKAN-LAYOUT.md)。以下保留历史记录。
 
 **下表为优化前基线。** 上一版见 [WGSL 初次优化](performance/OPTIMIZATION.md)，当时的默认实现见 [Intel 子组和常驻 CTC 基准](performance/ROUND3.md)。
 
