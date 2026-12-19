@@ -1,6 +1,6 @@
 //! Private single-queue executor. Each Runtime belongs to one Encoder mutex.
 //! Buffers in the prefix survive plan replacement. Tail buffers are shared
-//! across recordings. A successful submission always waits its fence.
+//! across recordings. Uploads may have one outstanding fence.
 use super::*;
 use ash::vk::{
     self, AccessFlags as Access, BufferUsageFlags as Usage, MemoryPropertyFlags as Mem,
@@ -79,6 +79,8 @@ pub(super) struct Runtime {
     pub labels: Vec<&'static str>,
     pub profile: bool,
     stage: Option<Buf>,
+    // Only model loading may leave one batch executing on this fence.
+    pending: bool,
     weight_blocks: Vec<WeightBlock>,
     used: u64,
 }
@@ -118,13 +120,16 @@ fn memory_type(
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        // Validation or pipeline creation can fail while the preceding
+        // upload still uses the command pool, buffers and descriptor sets.
+        let _ = self.wait_pending();
         if !self.pipelines.is_empty()
             && let Some(store) = &self.store
         {
             store.save(&self.gpu, self.cache);
         }
         let d = &self.gpu.device;
-        // SAFETY: all submissions are synchronous. On partial initialization
+        // SAFETY: all submitted work has finished. On partial initialization
         // null destruction handles are permitted. Arc keeps the device alive.
         unsafe {
             d.destroy_command_pool(self.pool, None);
@@ -177,6 +182,7 @@ impl Runtime {
             labels: vec![],
             profile: false,
             stage: None,
+            pending: false,
             weight_blocks: Vec::new(),
             used: 0,
         };
@@ -360,8 +366,9 @@ impl Runtime {
         let d = &self.gpu.device;
         ensure!(self.buffers[b.index].host, "not an upload buffer");
         let m = self.buffers[b.index].owned_memory;
-        // SAFETY: private coherent staging allocation, unmapped and idle,
-        // disjoint from input. Bounds above cover the entire copy.
+        // SAFETY: private coherent memory. Only the requested range must
+        // be idle. During upload, the GPU can read the disjoint other half.
+        // Bounds above cover the entire copy and the source is separate.
         unsafe {
             let ptr = d.map_memory(m, offset, data.len() as u64, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast(), data.len());
@@ -387,11 +394,34 @@ impl Runtime {
     pub fn stage(&mut self, data: &[u8]) -> Result<(Buf, u64)> {
         let size = data.len() as u64;
         let stage = self.stage.context("staging not initialized")?;
-        if self.used + size > stage.size {
+        // Keep one 64 MiB allocation. On NVIDIA, slots 0 and 1 each own
+        // one half, a command buffer and separate descriptor sets. Both
+        // vkCmdCopyBuffer and nv_pack use absolute offsets into this arena.
+        let overlap = self.gpu.nvidia_tiles();
+        let span = if overlap { stage.size / 2 } else { stage.size };
+        let slot = self.recent[0];
+        let limit = (slot as u64 + 1) * span;
+        // The first CTC bias may already be recorded in slot zero.
+        // Without a pending transfer its large weight can follow directly.
+        let fits_both = slot == 0 && !self.pending && size > span && self.used + size <= stage.size;
+        if self.used + size > limit && !fits_both {
             self.finish()?;
-            self.submit()?;
-            self.begin(false)?;
-            self.used = 0;
+            self.wait_pending()?;
+            if overlap && size <= span && self.used <= limit {
+                // The other slot has completed. Submit this slot and let
+                // the CPU read and validate more weights during transfer.
+                self.enqueue()?;
+                self.pending = true;
+                let next = slot ^ 1;
+                self.begin_slot(false, next, 0)?;
+                self.used = span * next as u64;
+            } else {
+                // The full-precision CTC projection spans both halves.
+                // No asynchronous batch may overlap such a copy.
+                self.submit()?;
+                self.begin(false)?;
+                self.used = 0;
+            }
         }
         self.write(stage, self.used, data)?;
         let offset = self.used;
@@ -421,6 +451,7 @@ impl Runtime {
     }
     pub fn end_upload(&mut self) -> Result<()> {
         self.finish()?;
+        self.wait_pending()?;
         self.submit()?;
         self.weight_blocks.clear();
         // Preserve indices of resident allocations; release the staging block.
@@ -458,10 +489,11 @@ impl Runtime {
         let d = &self.gpu.device;
         self.labels.clear();
         self.profile = profile;
-        // SAFETY: no outstanding work. RESET_COMMAND_BUFFER permits beginning
-        // a completed recording again, leaving the other slots executable.
+        // SAFETY: this slot has completed. RESET_COMMAND_BUFFER permits
+        // beginning it again. A pending upload uses the other slot, so
+        // neither the command pool nor its descriptor pool can be reset.
         unsafe {
-            if self.reuse.is_none() {
+            if self.reuse.is_none() && !self.pending {
                 d.reset_command_pool(self.pool, Default::default())?;
                 self.sets.iter_mut().for_each(Vec::clear);
                 d.reset_descriptor_pool(self.descriptors, Default::default())?;
@@ -537,6 +569,18 @@ impl Runtime {
         Ok(())
     }
     pub fn submit(&self) -> Result<()> {
+        self.enqueue()?;
+        self.wait()
+    }
+    fn wait_pending(&mut self) -> Result<()> {
+        if self.pending {
+            self.pending = false;
+            self.wait()?;
+        }
+        Ok(())
+    }
+    fn enqueue(&self) -> Result<()> {
+        ensure!(!self.pending, "previous upload still pending");
         let d = &self.gpu.device;
         let guard = self
             .gpu
@@ -553,6 +597,13 @@ impl Runtime {
                 self.fence,
             )?;
             drop(guard);
+        }
+        Ok(())
+    }
+    fn wait(&self) -> Result<()> {
+        let d = &self.gpu.device;
+        // SAFETY: the queue submission owns the private fence until now.
+        unsafe {
             if let Err(e) = d.wait_for_fences(&[self.fence], true, u64::MAX) {
                 let _guard = self
                     .gpu
@@ -862,6 +913,43 @@ mod tests {
         assert!(rt.pipelines.contains_key(&("missing", key.1)));
         Ok(())
     }
+    #[test]
+    #[ignore = "requires NVIDIA Vulkan compute"]
+    fn alternating_uploads_and_early_drop() -> Result<()> {
+        let gpu = sensevkoice_backend::open(
+            &sensevkoice_core::Device::Named("NVIDIA".into()),
+            Precision::Fp32,
+        )?;
+        let mut rt = Runtime::new(gpu.clone())?;
+        rt.start_upload()?;
+        let half = rt.stage.unwrap().size as usize / 2;
+        let mut uploads = Vec::new();
+        for (n, tag) in [(half, 1), (4, 2), (half, 3), (half + 4, 4), (64, 5)] {
+            let buf = rt.upload(&vec![tag; n])?;
+            uploads.push((buf, tag));
+        }
+        rt.end_upload()?;
+        assert!(!rt.pending);
+        let out = rt.alloc((half + 4) as u64, true)?;
+        for (buf, tag) in uploads {
+            rt.begin(false)?;
+            rt.copy(buf, out, 0, buf.size);
+            rt.finish()?;
+            rt.submit()?;
+            assert!(rt.read(out, buf.size as usize)?.iter().all(|&x| x == tag));
+        }
+        drop(rt);
+
+        // Simulate a rejected tensor after the first batch was submitted.
+        let mut rt = Runtime::new(gpu)?;
+        rt.start_upload()?;
+        rt.upload(&vec![42; half])?;
+        rt.upload(&[1, 2, 3, 4])?;
+        assert!(rt.pending);
+        drop(rt);
+        Ok(())
+    }
+
     #[test]
     fn weight_block_checks_type_alignment_and_capacity() {
         let mut block = WeightBlock {
