@@ -31,7 +31,7 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("nv" + suffix, "gemm", *defs, "ROWS=2")
 compile_shader("direct", "intel", "HALF", "DIRECT", "PAIRED", "ROWS=8")
 compile_shader("compact", "intel", "HALF", "DIRECT", "ROWS=8")
-compile_shader("sparse_up", "intel", "HALF", "DIRECT", "ROWS=8", "SPARSE_UP")
+compile_shader("sparse_up", "sparse_up", "HALF")
 compile_shader("sparse_down", "sparse_down", "HALF")
 compile_shader("compact32", "intel", "DIRECT", "ROWS=8")
 compile_shader("sparse_up32", "intel", "DIRECT", "ROWS=8", "SPARSE_UP")

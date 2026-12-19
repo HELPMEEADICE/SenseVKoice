@@ -137,10 +137,6 @@ void main(){
     // Each bit describes a scalar channel across the valid rows in this
     // tile. Test the rounded ReLU result consumed by the down projection.
     uvec4 nz=uvec4(0);
-#ifdef HALF
-    V expanded[8];
-    unroll_for(int j=0;j<8;j++) expanded[j]=V(0);
-#endif
 #endif
     unroll_for(uint j=0;j<ROWS;j++) if(base+j<t){
 #ifdef DOT
@@ -151,11 +147,7 @@ void main(){
 #ifdef SPARSE_UP
         V value=V(max(v,vec4(0)));
         nz|=uvec4(notEqual(value,V(0)));
-#ifdef HALF
-        expanded[j]=value;
-#else
         y[col*t+base+j]=value;
-#endif
 #elif defined(DIRECT) && !defined(PAIRED)
         uint dst=mode==1 ? col*t+base+j : (base+j)*N+col;
         y[dst]=V(mode==1?max(v,vec4(0)):v);
@@ -164,14 +156,6 @@ void main(){
 #endif
     }
 #ifdef SPARSE_UP
-#ifdef HALF
-    // Transpose each 8x4 tile in registers. One active channel then
-    // costs two aligned vector loads for the entire eight-frame tile.
-    unroll_for(uint p=0;p<4;p++) unroll_for(uint i=0;i<2;i++){
-        y[(tile.y*2048+col*4+p)*2+i]=V(expanded[i*4][p],expanded[i*4+1][p],
-                                       expanded[i*4+2][p],expanded[i*4+3][p]);
-    }
-#endif
     masks[tile.y*N+col]=nz.x|(nz.y<<1)|(nz.z<<2)|(nz.w<<3);
 #endif
 }

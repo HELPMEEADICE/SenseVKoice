@@ -576,9 +576,13 @@ impl Encoder {
                     } else {
                         spv!("sparse_up32")
                     },
-                    [128, 512, 1],
+                    if h { [0; 3] } else { [128, 512, 1] },
                     params,
-                    [32, tiles, 1],
+                    if h {
+                        [64, t.div_ceil(16), 1]
+                    } else {
+                        [32, tiles, 1]
+                    },
                     &[normed, b.up.w, b.up.b, wide, context],
                 )?;
                 rt.dispatch(

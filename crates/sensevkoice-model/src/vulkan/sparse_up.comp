@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common.glsl"
+// Intel FP16 FFN expansion. Each lane reuses two adjacent weights
+// across sixteen frames. Broadcast from lanes 0..7 twice so subgroups
+// with only eight active invocations can run the same kernel.
+RO(0,V,a); RO(1,f16vec2,b); RO(2,f16vec2,bias);
+RW(3,V,y); RW(4,uint16_t,masks);
+layout(local_size_x=16) in;
+void main(){
+    uvec2 tile=g.xy;
+    if((tile.y|3u)<gl_NumWorkGroups.y)
+        tile=(tile&~3u)|(tile.yx&3u);
+    uint base=tile.y*16;
+    uint col=tile.x*16+lane;
+    uint pos=base+gl_SubgroupInvocationID%8;
+    f16vec2 acc[16],other[16];
+    unroll_for(uint i=0;i<16;i++){acc[i]=f16vec2(0);other[i]=f16vec2(0);}
+    // Keep the two independent FP16 sums for even/odd four-channel
+    // groups. Add in FP32, apply bias and ReLU, then round to FP16.
+    for(uint h=0;h<128;h+=2){
+        unroll_for(uint u=0;u<2;u++){
+            V lo=a[(h+u)*t+min(pos,t-1)];
+            V hi=a[(h+u)*t+min(pos+8,t-1)];
+            V vals[16];
+            unroll_for(uint j=0;j<8;j++){
+                vals[j]=subgroupBroadcast(lo,j);
+                vals[j+8]=subgroupBroadcast(hi,j);
+            }
+            unroll_for(uint p=0;p<4;p++){
+                f16vec2 w=b[(4*(h+u)+p)*1024+col];
+                unroll_for(uint j=0;j<16;j++){
+                    if(u==1) other[j]=fma(f16vec2(vals[j][p]),w,other[j]);
+                    else acc[j]=fma(f16vec2(vals[j][p]),w,acc[j]);
+                }
+            }
+        }
+    }
+    // Contraction still consumes eight frames at a time. Do not write
+    // the second tile when none of its rows exist.
+    unroll_for(uint z=0;z<2;z++) if(base+8*z<t){
+        f16vec2 v[8];
+        uvec2 nz=uvec2(0);
+        unroll_for(uint j=0;j<8;j++){
+            uint i=z*8+j;
+            v[j]=base+i<t ? f16vec2(max(vec2(acc[i])+vec2(other[i])+vec2(bias[col]),vec2(0))) : f16vec2(0);
+            nz|=uvec2(notEqual(v[j],f16vec2(0)));
+        }
+        uint dst=tile.y*2+z;
+        unroll_for(uint c=0;c<2;c++) unroll_for(uint i=0;i<2;i++){
+            y[(dst*2048+col*2+c)*2+i]=V(v[i*4][c],v[i*4+1][c],v[i*4+2][c],v[i*4+3][c]);
+        }
+        masks[dst*1024+col]=uint16_t(nz.x|(nz.y<<1));
+    }
+}

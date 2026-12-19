@@ -26,6 +26,10 @@ void main(){
     for(uint h=0;h<128;h++){
         // Four adjacent expansion vectors each contribute four bits.
         uvec4 bits=masks[tile.y*128+h];
+#ifdef HALF
+        // Two 16-bit masks per word, two channels per mask.
+        bits=(bits|(bits>>14u))&15u;
+#endif
         uint mask=bits.x|(bits.y<<4)|(bits.z<<8)|(bits.w<<12);
         while(mask!=0){
             uint k=h*16+uint(findLSB(mask));

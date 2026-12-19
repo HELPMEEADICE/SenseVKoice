@@ -584,7 +584,7 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
     let down = upload(2048 * 512, |i| (i * 37 % 239) as i32 - 119)?;
     let down_bias = upload(512, |i| (i % 11) as i32 - 5)?;
     rt.end_upload()?;
-    for t in [1u32, 3, 4, 7, 8, 17, 39] {
+    for t in [1u32, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 39] {
         // One-hot inputs in the layout produced by norm2. Only the last frame sets bit 2047.
         let mut input = vec![0.; t as usize * 512];
         for frame in 0..t {
@@ -651,9 +651,13 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
             } else {
                 spv!("sparse_up32")
             },
-            [128, 512, 1],
+            if half { [0; 3] } else { [128, 512, 1] },
             params,
-            up_grid,
+            if half {
+                [64, t.div_ceil(16), 1]
+            } else {
+                up_grid
+            },
             &[sparse_input, up, up_bias, sparse_wide, masks],
         )?;
         rt.dispatch(
