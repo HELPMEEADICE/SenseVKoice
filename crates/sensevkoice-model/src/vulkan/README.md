@@ -48,8 +48,10 @@ rounding even with FP32 accumulators.
   The FP16 expansion projection interleaves two sums. FFN layer 49 always
   uses FP32. INT8 projection weights use per-column scales and 64-channel
   panels except at the padded CTC width. Activation scales are per frame.
-* The Intel FP32 FFN and unquantized FP16 FFNs with subgroup FP16
-  pass channel-major groups of four scalars to contraction. Intel FP32
+* The Intel FP32 FFN passes channel-major groups of four scalars to
+  contraction. Unquantized Intel FP16 FFNs with subgroup FP16 transpose
+  each 8×4 expansion tile in registers and zero-pad its last rows. Two
+  vector loads then supply eight frames for each active channel. Intel FP32
   normalization and attention also write channel-major inputs for the
   512-wide projections. The first QKV, CTC and mixed-precision layer 49
   FFN retain their row-major inputs. Expansion records four activity

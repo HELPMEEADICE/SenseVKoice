@@ -1,17 +1,16 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-#extension GL_KHR_shader_subgroup_ballot : require
 #ifdef HALF
-#extension GL_EXT_shader_subgroup_extended_types_float16 : require
-#define SCALAR float16_t
+RO(0,V,a);
 #else
-#define SCALAR float
+#extension GL_KHR_shader_subgroup_ballot : require
+RO(0,float,a);
 #endif
 // 2048 -> 512 FFN, eight frames per tile. All lanes read the same mask,
 // so each broadcast has all eight source lanes active. Visiting set bits
 // from low to high retains the dense kernel's order for nonzero channels.
-RO(0,SCALAR,a); RO(1,V,b); RO(2,V,bias); RW(3,V,y); RO(4,uvec4,masks);
+RO(1,V,b); RO(2,V,bias); RW(3,V,y); RO(4,uvec4,masks);
 layout(local_size_x=16) in;
 void main(){
     uvec2 tile=g.xy;
@@ -19,7 +18,9 @@ void main(){
         tile=(tile&~3u)|(tile.yx&3u);
     uint base=tile.y*8;
     uint col=tile.x*16+lane;
+#ifndef HALF
     uint row=min(base+gl_SubgroupInvocationID%8,t-1);
+#endif
     V acc[8];
     unroll_for(int j=0;j<8;j++) acc[j]=V(0);
     for(uint h=0;h<128;h++){
@@ -29,10 +30,19 @@ void main(){
         while(mask!=0){
             uint k=h*16+uint(findLSB(mask));
             mask&=mask-1;
-            SCALAR x=a[((k>>2)*t+row)*4+(k&3u)];
+#ifdef HALF
+            V lo=a[(tile.y*2048+k)*2];
+            V hi=a[(tile.y*2048+k)*2+1];
+#else
+            float x=a[((k>>2)*t+row)*4+(k&3u)];
+#endif
             V w=b[k*128+col];
             unroll_for(int j=0;j<8;j++){
+#ifdef HALF
+                acc[j]=fma(V(j<4?lo[j%4]:hi[j%4]),w,acc[j]);
+#else
                 acc[j]=fma(V(subgroupBroadcast(x,j)),w,acc[j]);
+#endif
             }
         }
     }

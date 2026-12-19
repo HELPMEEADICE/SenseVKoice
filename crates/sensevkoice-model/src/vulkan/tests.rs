@@ -584,7 +584,7 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
     let down = upload(2048 * 512, |i| (i * 37 % 239) as i32 - 119)?;
     let down_bias = upload(512, |i| (i % 11) as i32 - 5)?;
     rt.end_upload()?;
-    for t in [1u32, 17, 39] {
+    for t in [1u32, 3, 4, 7, 8, 17, 39] {
         // One-hot inputs in the layout produced by norm2. Only the last frame sets bit 2047.
         let mut input = vec![0.; t as usize * 512];
         for frame in 0..t {
@@ -613,7 +613,14 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
             buf
         };
         let wide = rt.alloc(4 * bytes, true)?;
-        let sparse_wide = rt.alloc(4 * bytes, true)?;
+        let sparse_wide = rt.alloc(
+            if half {
+                u64::from(t.next_multiple_of(8)) * 4096
+            } else {
+                4 * bytes
+            },
+            true,
+        )?;
         let expected = rt.alloc(bytes, true)?;
         let actual = rt.alloc(bytes, true)?;
         let masks = rt.alloc(2048 * u64::from(t), false)?;
@@ -666,6 +673,21 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
         for (stage, a, b) in [("up", wide, sparse_wide), ("down", expected, actual)] {
             let lhs = rt.read(a, a.size as usize)?;
             let rhs = rt.read(b, b.size as usize)?;
+            if half && stage == "up" {
+                // The dense path interleaves groups of four channels over
+                // time. The sparse path interleaves eight rows per channel.
+                let dense = lhs.as_chunks::<2>().0;
+                for (i, v) in rhs.as_chunks::<2>().0.iter().enumerate() {
+                    let row = i / (2048 * 8) * 8 + i % 8;
+                    let col = i / 8 % 2048;
+                    if row < t as usize {
+                        assert_eq!(v, &dense[(col / 4 * t as usize + row) * 4 + col % 4]);
+                    } else {
+                        assert_eq!(v, &[0; 2]);
+                    }
+                }
+                continue;
+            }
             if !half && stage == "up" {
                 // wide32 stores rows. The sparse expansion stores channels.
                 let vectors = rhs.as_chunks::<16>().0;

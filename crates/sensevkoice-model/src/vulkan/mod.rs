@@ -338,7 +338,10 @@ impl Encoder {
         let att = alloc(rt, 2048, false)?;
         let context = alloc(rt, 2048, false)?;
         let memory = trace.then(|| alloc(rt, 2048, false)).transpose()?;
-        let wide = alloc(rt, 8192, false)?;
+        // Sparse FP16 contraction loads whole eight-frame tiles. A
+        // 4096-byte half row fits the existing FP32 arena for t >= 4.
+        let mut wide = rt.alloc(u64::from(capacity.max(4)) * 8192, false)?;
+        wide.size = u64::from(t.max(4)) * 8192;
         let quant = if self.int8 {
             Some([alloc(rt, 2048, false)?, alloc(rt, 4, false)?])
         } else {
