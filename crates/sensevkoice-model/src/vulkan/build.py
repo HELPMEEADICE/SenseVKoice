@@ -53,5 +53,7 @@ for suffix, defs in [("32", []), ("16", ["HALF"])]:
 compile_shader("nv_short", "nv_short", "HALF")
 compile_shader("nv_tiny", "nv_tiny", "HALF")
 compile_shader("nv_medium", "nv_medium", "HALF")
+compile_shader("nv_pack", "nv_pack", "HALF")
+compile_shader("nv_panel", "nv_panel", "HALF")
 for cols in (16, 32):
     compile_shader(f"nv_coop{cols}", "nv_coop", "HALF", f"BLOCK={cols // 8}")

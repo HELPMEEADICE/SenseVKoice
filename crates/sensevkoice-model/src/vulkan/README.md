@@ -34,7 +34,7 @@ rounding even with FP32 accumulators.
 
 ## Data and synchronization
 
-* Projection weights are contiguous K by N. Specialization IDs
+* Checkpoint projection weights are contiguous K by N. Specialization IDs
   0 and 1 hold K/4 and N/4, and ID 2 selects bias only, bias plus ReLU, or
   rounded output plus FP32 residual. The CTC head pads to 25,056 columns.
   Both diagnostic logits and GPU argmax exclude the last column.
@@ -59,7 +59,12 @@ rounding even with FP32 accumulators.
 * NVIDIA FP16 projections with at least 16 frames can use
   `VK_KHR_cooperative_matrix`. The backend checks Vulkan 1.3, the memory
   model, fixed 32-lane compute subgroups and the 16×8×16 FP16 to FP32
-  operation before enabling it. One subgroup produces 16×16 or 16×32.
+  operation before enabling it. On these devices `nv_pack` transposes
+  16×8 half fragments from the staging buffer directly into eight-column
+  K panels. Each cooperative load reads 128 consecutive half values.
+  Below 16 frames `nv_panel` uses the same weights with scalar FP32 FMAs
+  in K order. FP32 and devices without this extension keep the original
+  layout. One cooperative subgroup produces 16×16 or 16×32.
   The last partial group loads the last 16 real frames and masks stores
   already owned by the preceding group. Keep every lane active for the
   matrix operations and barriers.

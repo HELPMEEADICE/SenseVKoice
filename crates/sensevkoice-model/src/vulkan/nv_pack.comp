@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Transpose 16x32 staged half weights into four column-major 16x8
+// fragments. One contiguous K panel per eight output channels. As in
+// pack.comp the push constants hold K, N/4 and the offset in half vec4s.
+RO(0,V,x); RW(1,V,y);
+layout(local_size_x=8,local_size_y=16) in;
+shared V tile[16*9];
+void main(){
+    tile[gl_LocalInvocationID.y*9+gl_LocalInvocationID.x]=x[flags+id.y*width+id.x];
+    barrier();
+    uint col=lane/4, row=(lane%4)*4;
+    V v;
+    unroll_for(uint i=0;i<4;i++) v[i]=tile[(row+i)*9+col/4][col%4];
+    uint panel=g.x*4+lane/32;
+    y[panel*(2*t)+g.y*32+lane%32]=v;
+}

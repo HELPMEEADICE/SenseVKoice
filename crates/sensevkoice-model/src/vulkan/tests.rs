@@ -611,7 +611,7 @@ fn cooperative_projection_tiles() -> Result<()> {
         rt.start_upload()?;
         let mut x = rt.upload(bytemuck::cast_slice(&bits(171 * k)))?;
         let p = Projection {
-            w: rt.upload(bytemuck::cast_slice(&bits(k * n)))?,
+            w: upload_weights(&mut rt, bytemuck::cast_slice(&bits(k * n)), k, n, true)?,
             b: rt.upload(bytemuck::cast_slice(&bits(n)))?,
             k: k as u32,
             n: n as u32,
@@ -619,7 +619,7 @@ fn cooperative_projection_tiles() -> Result<()> {
             scale: None,
         };
         rt.end_upload()?;
-        for t in [16, 17, 33, 87, 171] {
+        for t in [1, 5, 15, 16, 17, 33, 87, 171] {
             let linear = Linear {
                 t: t as u32,
                 subgroup: false,

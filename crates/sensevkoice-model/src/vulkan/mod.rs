@@ -115,6 +115,28 @@ fn pack(rt: &mut Runtime, raw: &[u8], k: usize, n: usize) -> Result<(Buf, Buf)> 
     )?;
     Ok((w, scale))
 }
+/// Pack directly from the upload buffer, without a second resident copy.
+fn upload_weights(rt: &mut Runtime, raw: &[u8], k: usize, n: usize, half: bool) -> Result<Buf> {
+    if !half || !rt.gpu.nvidia_coop() {
+        return rt.upload(raw);
+    }
+    ensure!(
+        raw.len() == k * n * 2 && k.is_multiple_of(16) && n.is_multiple_of(32),
+        "invalid cooperative projection shape"
+    );
+    let (src, offset) = rt.stage(raw)?;
+    ensure!(offset % 8 == 0, "misaligned cooperative weights");
+    let w = rt.alloc(raw.len() as u64, false)?;
+    rt.dispatch(
+        "nv_pack",
+        spv!("nv_pack"),
+        [0; 3],
+        [k as u32, n as u32 / 4, (offset / 8) as u32],
+        [n as u32 / 32, k as u32 / 16, 1],
+        &[src, w],
+    )?;
+    Ok(w)
+}
 fn projection(
     rt: &mut Runtime,
     r: &Reader,
@@ -131,7 +153,7 @@ fn projection(
         let (w, scale) = pack(rt, &raw, k, n)?;
         (w, Some(scale))
     } else {
-        (rt.upload(&raw)?, None)
+        (upload_weights(rt, &raw, k, n, h)?, None)
     };
     Ok(Projection {
         w,
@@ -754,7 +776,16 @@ impl Linear {
                 subgroup_grid,
                 &[x, p.w, p.b, y],
             )?;
-        } else if p.h && rt.gpu.nvidia_coop() && t >= 16 && p.n.is_multiple_of(32) {
+        } else if p.h && rt.gpu.nvidia_coop() && t < 16 {
+            rt.dispatch(
+                label,
+                spv!("nv_panel"),
+                spec,
+                params,
+                [p.n / 8, t.div_ceil(4), 1],
+                &[x, p.w, p.b, y, residual.unwrap_or(x)],
+            )?;
+        } else if p.h && rt.gpu.nvidia_coop() {
             // The 512-column projections need more independent warps.
             // Wider projections reuse each 16x16 input tile four times.
             let (shader, cols) = if p.n == 512 {
@@ -842,7 +873,7 @@ pub fn vulkan_gemm(
         }
     };
     let x = rt.upload(&ones(m * k))?;
-    let w = rt.upload(&ones(k * n))?;
+    let w = upload_weights(&mut rt, &ones(k * n), k, n, h)?;
     let b = rt.upload(&vec![0; n * if h { 2 } else { 4 }])?;
     rt.end_upload()?;
     let y = rt.alloc((m * n * if h { 2 } else { 4 }) as u64, false)?;
