@@ -1,6 +1,6 @@
 # CPU 与 Vulkan 实测
 
-最新结果见 [Intel 核显空闲恢复与 NVIDIA 加载到首次转写](performance/idle-startup/README.md)。包含 360 次 300 毫秒间隔实测、可选的 Intel FP16 活动窗口及其 GPU 开销，以及 NVIDIA 两种精度的 84 次进程启动。
+最新结果见 [Intel 核显空闲恢复与 NVIDIA 加载到首次转写](performance/idle-startup/README.md)。包含 360 次 300 毫秒间隔实测、可选的 Intel FP16 活动窗口及其 GPU 开销，以及 NVIDIA 两种精度的 184 次进程启动。
 
 之前的[连续请求、空闲后的频率与桌面争用分析](performance/startup/README.md)还记录了 NVIDIA 管线缓存的首次实现和分组实测。
 
