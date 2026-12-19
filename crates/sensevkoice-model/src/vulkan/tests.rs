@@ -772,3 +772,98 @@ fn local_softmax_preserves_scores() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NVIDIA Vulkan compute"]
+fn nvidia_sparse_down_matches_dense() -> Result<()> {
+    for_device(|gpu| {
+        if !gpu.nvidia_tiles() || gpu.subgroup != 32 || gpu.precision != Precision::Fp32 {
+            return Ok(());
+        }
+        let mut rt = Runtime::new(gpu)?;
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 37 % 251) as f32 - 124.) / 127.345)
+                .collect::<Vec<_>>()
+        };
+        rt.start_upload()?;
+        let w = rt.upload(bytemuck::cast_slice(&data(2048 * 512)))?;
+        let b = rt.upload(bytemuck::cast_slice(&data(512)))?;
+        rt.end_upload()?;
+        for t in [2u32, 3, 17, 87, 171] {
+            let rows = t as usize;
+            let mut wide = vec![0f32; rows * 2048];
+            for (i, row) in wide.chunks_exact_mut(2048).enumerate() {
+                let n = [0, 1, 15, 16, 17, 2048, 123, 0][(i / 2) % 8];
+                row[0] = -0.;
+                for j in (i % 2..n).step_by(2) {
+                    row[2047 - (j * 379) % 2048] = (j + 1) as f32 / 2048.;
+                }
+                if i == 2 {
+                    row[2047] = f32::from_bits(1);
+                }
+            }
+            let pairs = t.div_ceil(2);
+            let x = rt.alloc(t as u64 * 8192, true)?;
+            let idx = rt.alloc(t as u64 * 6144, true)?;
+            let y = rt.alloc(t as u64 * 2048, false)?;
+            let expected = rt.alloc(y.size, true)?;
+            let actual = rt.alloc(y.size, true)?;
+            rt.write(x, 0, bytemuck::cast_slice(&wide))?;
+            for dst in [expected, actual] {
+                rt.write(dst, 0, bytemuck::cast_slice(&data(rows * 512)))?;
+            }
+            rt.begin(false)?;
+            let params = [t, 0, 0];
+            rt.dispatch(
+                "dense",
+                spv!("nv32"),
+                [512, 128, 2],
+                params,
+                [8, t.div_ceil(8), 1],
+                &[x, w, b, y, expected],
+            )?;
+            rt.dispatch(
+                "ffn_active",
+                spv!("nv_active"),
+                [0; 3],
+                params,
+                [pairs, 1, 1],
+                &[x, idx],
+            )?;
+            rt.dispatch(
+                "ffn_down",
+                spv!("nv_sparse"),
+                [0; 3],
+                params,
+                [8, pairs, 1],
+                &[x, w, b, idx, actual],
+            )?;
+            rt.finish()?;
+            rt.submit()?;
+            let raw = rt.read(idx, pairs as usize * 2052 * 4)?;
+            let words = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect::<Vec<_>>();
+            for (pair, list) in wide.chunks(4096).zip(words.chunks_exact(2052)) {
+                let channels: Vec<_> = (0..2048u32)
+                    .filter(|&k| pair.chunks_exact(2048).any(|r| r[k as usize] != 0.))
+                    .collect();
+                assert_eq!(list[0] as usize, channels.len());
+                assert_eq!(&list[4..4 + channels.len()], channels);
+            }
+            let dense = rt.read(expected, rows * 2048)?;
+            let sparse = rt.read(actual, rows * 2048)?;
+            assert_eq!(
+                dense.iter().zip(&sparse).position(|(a, b)| a != b),
+                None,
+                "first differing byte at {t} frames"
+            );
+        }
+        Ok(())
+    })
+}

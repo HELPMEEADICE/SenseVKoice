@@ -555,7 +555,34 @@ impl Encoder {
                 )?;
             } else {
                 linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
-                linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+                if warp
+                    && !h
+                    && t >= 2
+                    && rt.gpu.properties.limits.max_compute_work_group_invocations >= 256
+                    && rt.gpu.properties.limits.max_compute_work_group_size[0] >= 256
+                {
+                    // After FSMN, QKV can hold one aligned active-channel list
+                    // per row pair: 2052 * ceil(t / 2) <= 1536 * t for t >= 2.
+                    let pairs = t.div_ceil(2);
+                    rt.dispatch(
+                        "ffn_active",
+                        spv!("nv_active"),
+                        [0; 3],
+                        params,
+                        [pairs, 1, 1],
+                        &[wide, qkv],
+                    )?;
+                    rt.dispatch(
+                        "ffn_down",
+                        spv!("nv_sparse"),
+                        [0; 3],
+                        params,
+                        [8, pairs, 1],
+                        &[wide, b.down.w, b.down.b, qkv, dst],
+                    )?;
+                } else {
+                    linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+                }
             }
             capture(rt, format!("layer{i}"), dst, false)?;
         }

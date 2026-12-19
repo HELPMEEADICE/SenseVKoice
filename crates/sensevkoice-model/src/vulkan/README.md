@@ -58,6 +58,11 @@ rounding even with FP32 accumulators.
   weights. Keep the separate FP16 store before residual addition.
   Through 192 frames Intel softmax uses one of six register counts,
   rounded up to the next multiple of four scores per lane.
+* NVIDIA FP32 contraction uses a 256-thread prefix scan on devices with
+  32-lane subgroups and sufficient workgroup capacity. Each pair of
+  frames reuses QKV storage for a count and an ordered list of nonzero
+  channels. Only exact zeros are discarded. The last odd frame writes
+  one row. The dense projection is the fallback.
 * NVIDIA FP16 projections with at least 16 frames can use
   `VK_KHR_cooperative_matrix`. The backend checks Vulkan 1.3, the memory
   model, fixed 32-lane compute subgroups and the 16×8×16 FP16 to FP32
@@ -73,8 +78,8 @@ rounding even with FP32 accumulators.
 * The general FP32 modules target Vulkan 1.1. Intel subgroup projections
   require negotiated Vulkan 1.2 and at least eight lanes supporting ballot,
   shuffle and arithmetic operations. INT8 additionally requires Vulkan 1.3
-  signed dot support and a minimum subgroup width of eight. Intel FP16
-  uses eight-lane normalization for 512-column encoder rows. NVIDIA FP16
+  signed dot support and a minimum subgroup width of eight. Intel
+  uses eight-lane normalization for 512-column encoder rows. NVIDIA
   uses 32 lanes on warp-sized subgroups. Keep the reduction tree stable,
   since rounding changes can alter subsequent INT8 scales.
 * A 64 MiB coherent staging buffer feeds device-local weights. During
