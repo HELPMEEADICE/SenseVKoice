@@ -66,6 +66,24 @@ pub(super) struct Encoder {
     pub(super) subgroup: bool,
     pub(super) int8: bool,
 }
+pub(super) struct Checkpoint {
+    pub reader: Reader,
+    ctc: Vec<u8>,
+}
+impl Checkpoint {
+    pub(super) fn open(dir: &Path, precision: Precision) -> Result<Self> {
+        let half = precision == Precision::Fp16;
+        let reader = Reader::open(dir, half)?;
+        let mut params = Parameters {
+            reader: &reader,
+            buf: Vec::new(),
+        };
+        let len = params.get("ctc.ctc_lo.weight", &[512, VOCAB], half)?.len();
+        let mut ctc = params.buf;
+        ctc.truncate(len);
+        Ok(Self { reader, ctc })
+    }
+}
 struct Parameters<'a> {
     reader: &'a Reader,
     buf: Vec<u8>,
@@ -179,6 +197,17 @@ fn projection(
 ) -> Result<Projection> {
     let b = rt.upload(r.get(&format!("{key}.bias"), &[n], h)?)?;
     let raw = r.get(&format!("{key}.weight"), &[k, n], h)?;
+    project_weights(rt, b, raw, k, n, h, int8)
+}
+fn project_weights(
+    rt: &mut Runtime,
+    b: Buf,
+    raw: &[u8],
+    k: usize,
+    n: usize,
+    h: bool,
+    int8: bool,
+) -> Result<Projection> {
     let n = n.next_multiple_of(4);
     let (w, scale) = if int8 {
         let (w, scale) = pack(rt, raw, k, n)?;
@@ -268,7 +297,7 @@ fn nvidia_wide(gpu: &Gpu, t: u32) -> Option<(runtime::Shader, u32)> {
 }
 
 impl Encoder {
-    pub(super) fn load(r: &Reader, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
+    pub(super) fn load(checkpoint: Checkpoint, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         let h = gpu.precision == Precision::Fp16;
         let subgroup = intel(&gpu);
         ensure!(
@@ -280,7 +309,7 @@ impl Encoder {
         // SAFETY: read_weights only uploads into this runtime and never
         // destroys or replaces its pipeline layout, device or cache.
         let (layers, after, tp, ctc) =
-            unsafe { rt.with_precompile(&jobs, |rt| Self::read_weights(rt, r, h, int8))? };
+            unsafe { rt.with_precompile(&jobs, |rt| Self::read_weights(rt, checkpoint, h, int8))? };
         let resident = rt.count();
         Ok(Self {
             state: Mutex::new(State {
@@ -299,15 +328,19 @@ impl Encoder {
     }
     fn read_weights(
         rt: &mut Runtime,
-        r: &Reader,
+        checkpoint: Checkpoint,
         h: bool,
         int8: bool,
     ) -> Result<(Vec<Block>, Pair, Pair, Projection)> {
         rt.start_upload()?;
         let r = &mut Parameters {
-            reader: r,
+            reader: &checkpoint.reader,
             buf: Vec::new(),
         };
+        // Consume the largest tensor before allocating the layer scratch.
+        let b = rt.upload(r.get("ctc.ctc_lo.bias", &[VOCAB], h)?)?;
+        let ctc = project_weights(rt, b, &checkpoint.ctc, 512, VOCAB, h, int8)?;
+        drop(checkpoint.ctc);
         let mut layers = Vec::with_capacity(70);
         for i in 0..70 {
             let p = match i {
@@ -350,7 +383,7 @@ impl Encoder {
         }
         let after = norm(rt, r, "encoder.after_norm", 512)?;
         let tp = norm(rt, r, "encoder.tp_norm", 512)?;
-        let ctc = projection(rt, r, "ctc.ctc_lo", 512, VOCAB, h, int8)?;
+
         rt.end_upload()?;
         Ok((layers, after, tp, ctc))
     }

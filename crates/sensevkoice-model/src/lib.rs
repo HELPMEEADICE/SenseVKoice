@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::{Dtype, tensor::Metadata};
 use sensevkoice_backend::Gpu;
-use sensevkoice_core::{Features, Language, Logits, Precision};
+use sensevkoice_core::{Device, Features, Language, Logits, Precision};
 use std::sync::Arc;
 use std::{
     fs::File,
@@ -229,16 +229,41 @@ impl Model {
             engine: Engine::Cpu(Box::new(cpu::Encoder::load(&r)?)),
         })
     }
+    /// Read and validate the final projection while the Vulkan loader
+    /// initializes. Never use a packed checkpoint after an FP32 fallback.
+    pub fn open_vulkan(
+        dir: &Path,
+        device: &Device,
+        precision: Precision,
+        int8: bool,
+    ) -> Result<(Self, Arc<Gpu>)> {
+        std::thread::scope(|scope| {
+            let pending = std::thread::Builder::new()
+                .spawn_scoped(scope, || vulkan::Checkpoint::open(dir, precision));
+            let gpu = sensevkoice_backend::open(device, precision)?;
+            let checkpoint = match pending {
+                Ok(worker) if gpu.precision == precision => worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("checkpoint reader panicked"))??,
+                _ => vulkan::Checkpoint::open(dir, gpu.precision)?,
+            };
+            let model = Self::from_checkpoint(checkpoint, gpu.clone(), int8)?;
+            Ok((model, gpu))
+        })
+    }
     pub fn load_vulkan(dir: &Path, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
-        let half = gpu.precision == Precision::Fp16;
+        let checkpoint = vulkan::Checkpoint::open(dir, gpu.precision)?;
+        Self::from_checkpoint(checkpoint, gpu, int8)
+    }
+
+    fn from_checkpoint(checkpoint: vulkan::Checkpoint, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         ensure!(
-            !int8 || (half && gpu.properties.vendor_id == 0x8086),
+            !int8 || (gpu.precision == Precision::Fp16 && gpu.properties.vendor_id == 0x8086),
             "Intel INT8 requires Intel Vulkan FP16"
         );
-        let r = Reader::open(dir, half)?;
         Ok(Self {
-            embedding: r.values("embed.weight", &[16, INPUT])?,
-            engine: Engine::Vulkan(Box::new(vulkan::Encoder::load(&r, gpu, int8)?)),
+            embedding: checkpoint.reader.values("embed.weight", &[16, INPUT])?,
+            engine: Engine::Vulkan(Box::new(vulkan::Encoder::load(checkpoint, gpu, int8)?)),
         })
     }
     pub fn profile_encoder(&self) -> Result<std::collections::BTreeMap<&'static str, f64>> {

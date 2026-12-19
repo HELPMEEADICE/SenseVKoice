@@ -138,8 +138,7 @@ impl Session {
         })
     }
     fn gpu(c: &RecognizerConfig) -> Result<Self> {
-        let gpu = sensevkoice_backend::open(&c.device, c.precision)?;
-        let model = Model::load_vulkan(&c.model_dir, gpu.clone(), c.intel_int8)?;
+        let (model, gpu) = Model::open_vulkan(&c.model_dir, &c.device, c.precision, c.intel_int8)?;
         Ok(Self {
             model,
             backend: "vulkan",
