@@ -3,7 +3,7 @@ import argparse
 from contextlib import contextmanager
 from itertools import groupby
 import json
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -47,25 +47,30 @@ def collapse(ids):
 
 
 def compare(args, wav):
-    with worker(args.before, args, wav) as (a, old), worker(args.after, args, wav) as (b, new):
+    first, second = (args.after, args.before) if args.reverse else (args.before, args.after)
+    with worker(first, args, wav) as (a, left), worker(second, args, wav) as (b, right):
         if len(a) != len(b) or collapse(a) != collapse(b):
             raise RuntimeError(f"CTC mismatch for {wav}")
         changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
         if args.exact and changed:
             raise RuntimeError(f"Frame IDs differ for {wav} at indices {changed}")
-        samples = []
+        warmup, samples = [], []
         for i in range(args.warmup + args.pairs):
-            pair = [old(), new()] if i % 2 == 0 else [new(), old()][::-1]
-            if i >= args.warmup:
-                samples.append(pair)
+            pair = [left(), right()] if i % 2 == 0 else [right(), left()][::-1]
+            if args.reverse:
+                pair.reverse()
+            (warmup if i < args.warmup else samples).append(pair)
     before, after = zip(*samples)
     reduction = median(100 * (1 - y / x) for x, y in samples)
+    p95 = ceil(0.95 * len(samples)) - 1
     print(f"{wav} {median(before):.3f} -> {median(after):.3f} ms, "
+          f"P95 {sorted(before)[p95]:.3f} -> {sorted(after)[p95]:.3f} ms, "
           f"median paired reduction {reduction:+.2f}%, "
           f"faster in {sum(y < x for x, y in samples)}/{len(samples)} pairs", flush=True)
     return dict(device=args.device, precision="fp32" if args.fp32 or args.device.lower() == "cpu" else "fp16",
                 input=wav, frames=len(a), changed_frames=changed,
-                tokens=collapse(a), warmup=args.warmup, pairs_ms=samples)
+                tokens=collapse(a), warmup=args.warmup, warmup_ms=warmup,
+                reverse=args.reverse, pairs_ms=samples)
 
 
 def main():
@@ -75,6 +80,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", required=True)
     parser.add_argument("--fp32", action="store_true", help="use FP32 on the selected GPU")
+    parser.add_argument("--reverse", action="store_true",
+                        help="load and run the candidate first, still report before then after")
     parser.add_argument("--exact", action="store_true",
                         help="also require identical frame IDs before CTC collapse")
     parser.add_argument("--model-dir", default="models/sensevoice-small")
