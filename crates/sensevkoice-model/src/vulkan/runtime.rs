@@ -46,6 +46,18 @@ impl WeightBlock {
 }
 
 type Key = (&'static str, [u32; 3]);
+pub(super) type Job = ((&'static str, &'static [u8]), [u32; 3]);
+struct Pipeline {
+    gpu: Arc<Gpu>,
+    handle: vk::Pipeline,
+}
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // SAFETY: each pipeline has one owner. A worker's unclaimed
+        // pipeline has never been submitted. Runtime waits for every fence.
+        unsafe { self.gpu.device.destroy_pipeline(self.handle, None) }
+    }
+}
 pub(super) struct Runtime {
     pub gpu: Arc<Gpu>,
     pool: vk::CommandPool,
@@ -62,7 +74,7 @@ pub(super) struct Runtime {
     set_layout: vk::DescriptorSetLayout,
     query: vk::QueryPool,
     buffers: Vec<Allocation>,
-    pipelines: HashMap<Key, vk::Pipeline>,
+    pipelines: HashMap<Key, Pipeline>,
     pub labels: Vec<&'static str>,
     pub profile: bool,
     stage: Option<Buf>,
@@ -118,9 +130,7 @@ impl Drop for Runtime {
             d.destroy_query_pool(self.query, None);
             d.destroy_fence(self.fence, None);
             d.destroy_descriptor_pool(self.descriptors, None);
-            for p in self.pipelines.values() {
-                d.destroy_pipeline(*p, None);
-            }
+            self.pipelines.clear();
             d.destroy_pipeline_cache(self.cache, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
@@ -568,12 +578,61 @@ impl Runtime {
         }
         Ok(times)
     }
+    /// # Safety
+    /// The upload callback must keep this runtime, its cache, layout and
+    /// device alive and unchanged until it returns.
+    pub(super) unsafe fn with_precompile<T>(
+        &mut self,
+        jobs: &[Job],
+        upload: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if jobs.is_empty() || self.store.as_ref().is_some_and(|s| s.restored()) {
+            return upload(self);
+        }
+        let gpu = self.gpu.clone();
+        let (cache, layout) = (self.cache, self.layout);
+        let mut batches: [Vec<_>; 2] = Default::default();
+        let result = std::thread::scope(|scope| {
+            for (index, batch) in batches.iter_mut().enumerate() {
+                let gpu = &gpu;
+                // Thread creation and compilation are best effort. Any
+                // missing key is retried by the normal dispatch path.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    for &((name, code), spec) in jobs.iter().skip(index).step_by(2) {
+                        let key = (name, spec);
+                        // SAFETY: both workers join before returning, even
+                        // on error. The cache uses Vulkan's default internal
+                        // synchronization, also during FP16 weight packing.
+                        if let Ok(p) = unsafe { Self::compile(gpu, cache, layout, key, code) } {
+                            batch.push((key, p));
+                        }
+                    }
+                });
+            }
+            upload(self)
+        });
+        self.pipelines.extend(batches.into_iter().flatten());
+        result
+    }
     fn pipeline(&mut self, key: Key, code: &[u8]) -> Result<vk::Pipeline> {
         if let Some(p) = self.pipelines.get(&key) {
-            return Ok(*p);
+            return Ok(p.handle);
         }
+        // SAFETY: the device, cache and layout all belong to this runtime.
+        let p = unsafe { Self::compile(&self.gpu, self.cache, self.layout, key, code) }?;
+        let handle = p.handle;
+        self.pipelines.insert(key, p);
+        Ok(handle)
+    }
+    unsafe fn compile(
+        gpu: &Arc<Gpu>,
+        cache: vk::PipelineCache,
+        layout: vk::PipelineLayout,
+        key: Key,
+        code: &[u8],
+    ) -> Result<Pipeline> {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
-        let d = &self.gpu.device;
+        let d = &gpu.device;
         let maps = [0, 1, 2].map(|i| vk::SpecializationMapEntry {
             constant_id: i,
             offset: i * 4,
@@ -595,10 +654,10 @@ impl Runtime {
                 stage = stage.specialization_info(&spec);
             }
             let result = d.create_compute_pipelines(
-                self.cache,
+                cache,
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(stage)
-                    .layout(self.layout)],
+                    .layout(layout)],
                 None,
             );
             d.destroy_shader_module(module, None);
@@ -610,8 +669,10 @@ impl Runtime {
                     e
                 })
                 .with_context(|| format!("pipeline {}", key.0))?[0];
-            self.pipelines.insert(key, p);
-            Ok(p)
+            Ok(Pipeline {
+                gpu: gpu.clone(),
+                handle: p,
+            })
         }
     }
     pub fn dispatch(
@@ -708,6 +769,31 @@ impl Runtime {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires NVIDIA Vulkan compute"]
+    fn precompile_upload_failure_and_retry() -> Result<()> {
+        let gpu = sensevkoice_backend::open(
+            &sensevkoice_core::Device::Named("NVIDIA".into()),
+            Precision::Fp32,
+        )?;
+        let mut rt = Runtime::new(gpu)?;
+        let top = &include_bytes!("spv/top32.spv")[..];
+        let key = ("retry", [0; 3]);
+        let jobs: [Job; 3] = [
+            (("top", top), [0; 3]),
+            // Invalid byte length fails before reaching the driver.
+            ((key.0, &[0]), key.1),
+            (("top", top), [0; 3]),
+        ];
+        // SAFETY: the failing callback leaves all Vulkan resources intact.
+        let result: Result<()> =
+            unsafe { rt.with_precompile(&jobs, |_| anyhow::bail!("upload failed")) };
+        assert_eq!(result.unwrap_err().to_string(), "upload failed");
+        assert!(!rt.pipelines.contains_key(&key));
+        let p = rt.pipeline(key, top)?;
+        assert_eq!(p, rt.pipeline(key, top)?);
+        Ok(())
+    }
     #[test]
     fn weight_block_checks_type_alignment_and_capacity() {
         let mut block = WeightBlock {

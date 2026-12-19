@@ -93,6 +93,10 @@ impl Store {
         Some(bytes)
     }
 
+    pub fn restored(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub fn restore(&mut self, gpu: &Gpu) -> Option<vk::PipelineCache> {
         let bytes = self.read(&gpu.properties)?;
         // SAFETY: this app's own vkGetPipelineCacheData output in the user's

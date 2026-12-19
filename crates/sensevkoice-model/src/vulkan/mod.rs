@@ -200,6 +200,56 @@ fn intel(g: &Gpu) -> bool {
         && g.supports_intel_subgroups()
         && std::env::var_os("SVK_WIDE_ACCUM").is_none()
 }
+// The first upload overlaps compilation of projections shared across
+// normal utterances. Length-specific attention, wide FP32 tiles and the
+// short FP16 panel path stay lazy. The runtime skips this on a cache hit.
+fn nvidia_pipelines(gpu: &Gpu) -> Vec<runtime::Job> {
+    let limits = gpu.properties.limits;
+    if !gpu.nvidia_tiles()
+        || gpu.subgroup != 32
+        || limits.max_compute_shared_memory_size < 18432
+        || limits.max_compute_work_group_invocations < 256
+        || limits.max_compute_work_group_size[0] < 256
+    {
+        return Vec::new();
+    }
+    let z = [0; 3];
+    if gpu.precision == Precision::Fp32 {
+        return vec![
+            (spv!("gemm32"), [140, 384, 0]),
+            (spv!("nv32"), [128, 128, 0]),
+            (spv!("gemm32"), [128, 6264, 0]),
+            (spv!("nv_sparse"), z),
+            (spv!("norm32"), z),
+            (spv!("qk32"), z),
+            (spv!("nv_active"), z),
+            (spv!("fsmn_residual32"), z),
+            (spv!("nv_norm32"), z),
+            (spv!("top32"), z),
+        ];
+    }
+    let mut jobs = vec![
+        // The FFN in layer 49 stays FP32 even with cooperative matrices.
+        (spv!("gemm32"), [128, 512, 1]),
+        (spv!("nv32"), [512, 128, 2]),
+        (spv!("norm16"), z),
+        (spv!("norm32"), z),
+        (spv!("fsmn_residual16"), z),
+        (spv!("nv_norm16"), z),
+        (spv!("top16"), z),
+    ];
+    if gpu.nvidia_coop() {
+        jobs.extend([
+            (spv!("nv_coop32"), [140, 384, 0]),
+            (spv!("nv_coop16"), [128, 128, 0]),
+            (spv!("nv_coop32"), [128, 384, 0]),
+            (spv!("nv_coop32"), [128, 512, 1]),
+            (spv!("nv_coop16"), [512, 128, 2]),
+            (spv!("nv_coop32"), [128, 6264, 0]),
+        ]);
+    }
+    jobs
+}
 impl Encoder {
     pub(super) fn load(r: &Reader, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         let h = gpu.precision == Precision::Fp16;
@@ -209,6 +259,33 @@ impl Encoder {
             "INT8 requires Intel FP16 subgroups and Vulkan integer dot products"
         );
         let mut rt = Runtime::with_cache(gpu.clone(), pipeline_cache::Store::for_gpu(&gpu))?;
+        let jobs = nvidia_pipelines(&gpu);
+        // SAFETY: read_weights only uploads into this runtime and never
+        // destroys or replaces its pipeline layout, device or cache.
+        let (layers, after, tp, ctc) =
+            unsafe { rt.with_precompile(&jobs, |rt| Self::read_weights(rt, r, h, int8))? };
+        let resident = rt.count();
+        Ok(Self {
+            state: Mutex::new(State {
+                rt,
+                resident,
+                plans: Vec::new(),
+                active: 0,
+            }),
+            layers,
+            after,
+            tp,
+            ctc,
+            subgroup,
+            int8,
+        })
+    }
+    fn read_weights(
+        rt: &mut Runtime,
+        r: &Reader,
+        h: bool,
+        int8: bool,
+    ) -> Result<(Vec<Block>, Pair, Pair, Projection)> {
         rt.start_upload()?;
         let r = &mut Parameters {
             reader: r,
@@ -225,33 +302,17 @@ impl Encoder {
             let fp = h && i != 49;
             let q = int8 && matches!(i,20..=39|41..=49|60..=69);
             layers.push(Block {
-                first: norm(&mut rt, r, &format!("{p}.norm1"), k)?,
-                qkv: projection(
-                    &mut rt,
-                    r,
-                    &format!("{p}.self_attn.linear_q_k_v"),
-                    k,
-                    1536,
-                    h,
-                    q,
-                )?,
-                out: projection(
-                    &mut rt,
-                    r,
-                    &format!("{p}.self_attn.linear_out"),
-                    512,
-                    512,
-                    h,
-                    q,
-                )?,
+                first: norm(rt, r, &format!("{p}.norm1"), k)?,
+                qkv: projection(rt, r, &format!("{p}.self_attn.linear_q_k_v"), k, 1536, h, q)?,
+                out: projection(rt, r, &format!("{p}.self_attn.linear_out"), 512, 512, h, q)?,
                 taps: rt.upload(r.get(
                     &format!("{p}.self_attn.fsmn_block.weight"),
                     &[11, 512],
                     h,
                 )?)?,
-                second: norm(&mut rt, r, &format!("{p}.norm2"), 512)?,
+                second: norm(rt, r, &format!("{p}.norm2"), 512)?,
                 up: projection(
-                    &mut rt,
+                    rt,
                     r,
                     &format!("{p}.feed_forward.w_1"),
                     512,
@@ -260,7 +321,7 @@ impl Encoder {
                     q && fp,
                 )?,
                 down: projection(
-                    &mut rt,
+                    rt,
                     r,
                     &format!("{p}.feed_forward.w_2"),
                     2048,
@@ -270,25 +331,11 @@ impl Encoder {
                 )?,
             });
         }
-        let after = norm(&mut rt, r, "encoder.after_norm", 512)?;
-        let tp = norm(&mut rt, r, "encoder.tp_norm", 512)?;
-        let ctc = projection(&mut rt, r, "ctc.ctc_lo", 512, VOCAB, h, int8)?;
+        let after = norm(rt, r, "encoder.after_norm", 512)?;
+        let tp = norm(rt, r, "encoder.tp_norm", 512)?;
+        let ctc = projection(rt, r, "ctc.ctc_lo", 512, VOCAB, h, int8)?;
         rt.end_upload()?;
-        let resident = rt.count();
-        Ok(Self {
-            state: Mutex::new(State {
-                rt,
-                resident,
-                plans: Vec::new(),
-                active: 0,
-            }),
-            layers,
-            after,
-            tp,
-            ctc,
-            subgroup,
-            int8,
-        })
+        Ok((layers, after, tp, ctc))
     }
     pub(super) fn reserved(&self) -> u64 {
         self.state
