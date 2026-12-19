@@ -43,6 +43,16 @@ python tools/bench/paired.py scratch/before.exe scratch/after.exe scratch/nv5.js
 
 Each pair runs both executables in alternating order. The summary shows the median of each build's per-process percentiles and the median percentage reduction across pairs. Positive reductions mean lower latency. The JSONL retains startup costs and the full CLI reports. With `--verify`, each process must use the same device and match the first baseline's audio duration, tokens, text, language, emotion and events. The script also rejects reported fallback and token changes during measured iterations.
 
+To compare loading plus first transcription, supply a new directory with
+`--startup-cache`. The script isolates the two application caches, prints
+the first pair separately and summarizes all subsequent launches. The
+driver's own cache may already contain compiled pipelines. The sum uses
+`model_load_ms + first.total_ms` for each process before taking medians.
+
+```sh
+python tools/bench/paired.py scratch/before.exe scratch/after.exe scratch/startup.jsonl --device NVIDIA --precision fp32 --input scratch/10.wav --pairs 13 --warmup 0 --iterations 4 --verify --startup-cache scratch/nv-cache
+```
+
 ## Sustained 5-second NVIDIA check
 
 ```sh
