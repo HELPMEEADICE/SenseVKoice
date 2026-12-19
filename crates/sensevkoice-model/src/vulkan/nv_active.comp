@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+// Each of eight warps covers 256 consecutive FFN channels. Reuse the
+// consumed QKV buffer for one count and up to 2048 indices per row pair.
+RO(0,vec4,a); RW(1,uint,indices);
+layout(local_size_x=256) in;
+shared uint totals[8];
+void main(){
+    uint block=gl_SubgroupID*32+gl_SubgroupInvocationID;
+    uint row=g.x*2;
+    uint mask=0;
+    unroll_for(uint u=0;u<2;u++){
+        uint i=row*512+block*2+u;
+        uvec4 bits=floatBitsToUint(a[i]);
+        if(row+1<t) bits|=floatBitsToUint(a[i+512]);
+        // Keep subnormals and ignore both signs of zero.
+        uvec4 b=uvec4(notEqual(bits<<1,uvec4(0)));
+        mask|=(b.x|(b.y<<1)|(b.z<<2)|(b.w<<3))<<(u*4);
+    }
+    uint count=uint(bitCount(mask));
+    uint offset=subgroupExclusiveAdd(count);
+    if(gl_SubgroupInvocationID==31) totals[gl_SubgroupID]=offset+count;
+    barrier();
+    // A prefix sum, rather than atomic append, preserves dense FMA order.
+    for(uint i=0;i<gl_SubgroupID;i++) offset+=totals[i];
+    uint base=g.x*2052;
+    if(block==255) indices[base]=offset+count;
+    while(mask!=0){
+        indices[base+4+offset++]=block*8+uint(findLSB(mask));
+        mask&=mask-1;
+    }
+}

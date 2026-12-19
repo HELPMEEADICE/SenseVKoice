@@ -35,7 +35,9 @@ void main(){
             coopMatLoad(lhs,a,start*K*4+k,K*4,gl_CooperativeMatrixLayoutRowMajor);
             unroll_for(int j=0;j<BLOCK;j++){
                 MAT_B rhs;
-                coopMatLoad(rhs,b,k*N*4+col+j*8,N*4,gl_CooperativeMatrixLayoutRowMajor);
+                // nv_pack lays out each 16x8 fragment contiguously. The
+                // K loop advances by 128 halves in its eight-column panel.
+                coopMatLoad(rhs,b,(col+j*8)*K*4+k*8,16,gl_CooperativeMatrixLayoutColumnMajor);
                 acc[j]=coopMatMulAdd(lhs,rhs,acc[j]);
             }
         }

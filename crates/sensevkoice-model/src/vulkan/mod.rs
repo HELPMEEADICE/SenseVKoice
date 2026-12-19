@@ -4,6 +4,8 @@ use super::*;
 use half::{f16, slice::HalfFloatSliceExt};
 use runtime::{Buf, Runtime};
 use std::{collections::BTreeMap, sync::Mutex};
+mod idle;
+mod pipeline_cache;
 mod runtime;
 
 macro_rules! spv {
@@ -57,7 +59,8 @@ struct State {
     active: usize,
 }
 pub(super) struct Encoder {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    keep_alive: Option<idle::KeepAlive>,
     layers: Vec<Block>,
     after: Pair,
     tp: Pair,
@@ -65,34 +68,82 @@ pub(super) struct Encoder {
     pub(super) subgroup: bool,
     pub(super) int8: bool,
 }
-fn param(r: &Reader, name: &str, shape: &[usize], h: bool) -> Result<Vec<u8>> {
-    let (mut raw, ty) = r.raw(name, shape)?;
-    if h && ty == Dtype::F32 {
-        let mut dst = vec![f16::ZERO; raw.len() / 4];
-        dst.convert_from_f32_slice(
-            bytemuck::try_cast_slice(&raw).map_err(|_| anyhow::anyhow!("unaligned checkpoint"))?,
-        );
-        raw = bytemuck::cast_slice(dst.reinterpret_cast()).to_vec();
-    } else {
-        ensure!(h || ty == Dtype::F32, "unexpected half precision {name}");
-    }
-    if shape.last() == Some(&VOCAB) {
-        let size = if h { 2 } else { 4 };
-        let mut padded = vec![0; raw.len() / VOCAB * (VOCAB + 1)];
-        for (src, dst) in raw
-            .chunks_exact(VOCAB * size)
-            .zip(padded.chunks_exact_mut((VOCAB + 1) * size))
-        {
-            dst[..src.len()].copy_from_slice(src);
-        }
-        raw = padded;
-    }
-    Ok(raw)
+pub(super) struct Checkpoint {
+    pub reader: Reader,
+    ctc: Vec<u8>,
 }
-fn norm(rt: &mut Runtime, r: &Reader, key: &str, n: usize) -> Result<Pair> {
+impl Checkpoint {
+    pub(super) fn open(dir: &Path, precision: Precision) -> Result<Self> {
+        let half = precision == Precision::Fp16;
+        let reader = Reader::open(dir, half)?;
+        let mut params = Parameters {
+            reader: &reader,
+            buf: Vec::new(),
+        };
+        let len = params.get("ctc.ctc_lo.weight", &[512, VOCAB], half)?.len();
+        let mut ctc = params.buf;
+        ctc.truncate(len);
+        Ok(Self { reader, ctc })
+    }
+}
+struct Parameters<'a> {
+    reader: &'a Reader,
+    buf: Vec<u8>,
+}
+
+impl Parameters<'_> {
+    fn get(&mut self, name: &str, shape: &[usize], h: bool) -> Result<&[u8]> {
+        let size = if h { 2 } else { 4 };
+        let vocab = shape.last() == Some(&VOCAB);
+        if vocab {
+            // Include the extra CTC column before reading the largest tensor.
+            let rows = shape[..shape.len() - 1].iter().product::<usize>();
+            let padded = rows * (VOCAB + 1) * size;
+            self.buf
+                .reserve_exact(padded.saturating_sub(self.buf.len()));
+        }
+        let (raw, ty) = self.reader.raw(name, shape, &mut self.buf)?;
+        let mut len = raw.len();
+        if h && ty == Dtype::F32 {
+            let mut dst = vec![f16::ZERO; raw.len() / 4];
+            dst.convert_from_f32_slice(
+                bytemuck::try_cast_slice(raw)
+                    .map_err(|_| anyhow::anyhow!("unaligned checkpoint"))?,
+            );
+            len /= 2;
+            self.buf[..len].copy_from_slice(bytemuck::cast_slice(dst.reinterpret_cast()));
+        } else {
+            ensure!(h || ty == Dtype::F32, "unexpected half precision {name}");
+        }
+        if vocab {
+            len = pad_vocab(&mut self.buf, len, size);
+        }
+        Ok(&self.buf[..len])
+    }
+}
+
+fn pad_vocab(buf: &mut Vec<u8>, len: usize, size: usize) -> usize {
+    let width = VOCAB * size;
+    let rows = len / width;
+    let padded = len + rows * size;
+    if buf.len() < padded {
+        buf.resize(padded, 0);
+    }
+    // Expand in reverse so the extra zero in each row never overwrites
+    // unread weights. A reused scratch buffer can contain a nonzero tail.
+    for i in (0..rows).rev() {
+        let start = i * width;
+        let dst = start + i * size;
+        buf.copy_within(start..start + width, dst);
+        buf[dst + width..dst + width + size].fill(0);
+    }
+    padded
+}
+
+fn norm(rt: &mut Runtime, r: &mut Parameters<'_>, key: &str, n: usize) -> Result<Pair> {
     Ok([
-        rt.upload(&param(r, &format!("{key}.weight"), &[n], false)?)?,
-        rt.upload(&param(r, &format!("{key}.bias"), &[n], false)?)?,
+        rt.upload(r.get(&format!("{key}.weight"), &[n], false)?)?,
+        rt.upload(r.get(&format!("{key}.bias"), &[n], false)?)?,
     ])
 }
 /// Convert staged half weights into per-channel signed byte panels.
@@ -115,23 +166,56 @@ fn pack(rt: &mut Runtime, raw: &[u8], k: usize, n: usize) -> Result<(Buf, Buf)> 
     )?;
     Ok((w, scale))
 }
+/// Pack directly from the upload buffer, without a second resident copy.
+fn upload_weights(rt: &mut Runtime, raw: &[u8], k: usize, n: usize, half: bool) -> Result<Buf> {
+    if !half || !rt.gpu.nvidia_coop() {
+        return rt.upload(raw);
+    }
+    ensure!(
+        raw.len() == k * n * 2 && k.is_multiple_of(16) && n.is_multiple_of(32),
+        "invalid cooperative projection shape"
+    );
+    let (src, offset) = rt.stage(raw)?;
+    ensure!(offset % 8 == 0, "misaligned cooperative weights");
+    let w = rt.alloc(raw.len() as u64, false)?;
+    rt.dispatch(
+        "nv_pack",
+        spv!("nv_pack"),
+        [0; 3],
+        [k as u32, n as u32 / 4, (offset / 8) as u32],
+        [n as u32 / 32, k as u32 / 16, 1],
+        &[src, w],
+    )?;
+    Ok(w)
+}
 fn projection(
     rt: &mut Runtime,
-    r: &Reader,
+    r: &mut Parameters<'_>,
     key: &str,
     k: usize,
     n: usize,
     h: bool,
     int8: bool,
 ) -> Result<Projection> {
-    let raw = param(r, &format!("{key}.weight"), &[k, n], h)?;
-    let b = rt.upload(&param(r, &format!("{key}.bias"), &[n], h)?)?;
+    let b = rt.upload(r.get(&format!("{key}.bias"), &[n], h)?)?;
+    let raw = r.get(&format!("{key}.weight"), &[k, n], h)?;
+    project_weights(rt, b, raw, k, n, h, int8)
+}
+fn project_weights(
+    rt: &mut Runtime,
+    b: Buf,
+    raw: &[u8],
+    k: usize,
+    n: usize,
+    h: bool,
+    int8: bool,
+) -> Result<Projection> {
     let n = n.next_multiple_of(4);
     let (w, scale) = if int8 {
-        let (w, scale) = pack(rt, &raw, k, n)?;
+        let (w, scale) = pack(rt, raw, k, n)?;
         (w, Some(scale))
     } else {
-        (rt.upload(&raw)?, None)
+        (upload_weights(rt, raw, k, n, h)?, None)
     };
     Ok(Projection {
         w,
@@ -147,16 +231,153 @@ fn intel(g: &Gpu) -> bool {
         && g.supports_intel_subgroups()
         && std::env::var_os("SVK_WIDE_ACCUM").is_none()
 }
+// Workers first compile shared projections. If the checkpoint is still
+// uploading they can take shape-specific jobs, including the attention
+// buckets spanning the default 30-second segment. Dispatch still selects
+// the exact same shader and constants for the actual frame count.
+fn nvidia_pipelines(gpu: &Gpu) -> (Vec<runtime::Job>, Vec<runtime::Job>) {
+    let limits = gpu.properties.limits;
+    if !gpu.nvidia_tiles()
+        || gpu.subgroup != 32
+        || limits.max_compute_shared_memory_size < 18432
+        || limits.max_compute_work_group_invocations < 256
+        || limits.max_compute_work_group_size[0] < 256
+    {
+        return Default::default();
+    }
+    let z = [0; 3];
+    let buckets = [128, 256, 512];
+    let mut variants = Vec::new();
+    if gpu.precision == Precision::Fp32 {
+        if limits.max_compute_shared_memory_size >= 36 * 1024 {
+            for shader in [spv!("nv_fp32_128x32"), spv!("nv_fp32_128x16")] {
+                variants.extend([(shader, [128, 384, 0]), (shader, [128, 512, 1])]);
+            }
+        }
+        variants.extend(buckets.map(|n| (spv!("warp32"), [n, 0, 0])));
+        // Eight-row tiles require K divisible by 32. The 560-wide first
+        // layer always uses gemm32, including for short utterances.
+        variants.extend([[128, 384, 0], [128, 512, 1]].map(|s| (spv!("nv32"), s)));
+        let jobs = vec![
+            (spv!("gemm32"), [140, 384, 0]),
+            (spv!("nv32"), [128, 128, 0]),
+            (spv!("gemm32"), [128, 6264, 0]),
+            (spv!("nv_sparse"), z),
+            (spv!("norm32"), z),
+            (spv!("qk32"), z),
+            (spv!("nv_active"), z),
+            (spv!("fsmn_residual32"), z),
+            (spv!("nv_norm32"), z),
+            (spv!("top32"), z),
+        ];
+        return (jobs, variants);
+    }
+    let mut jobs = vec![
+        // The FFN in layer 49 stays FP32 even with cooperative matrices.
+        (spv!("gemm32"), [128, 512, 1]),
+        (spv!("nv32"), [512, 128, 2]),
+        (spv!("norm16"), z),
+        (spv!("norm32"), z),
+        (spv!("fsmn_residual16"), z),
+        (spv!("nv_norm16"), z),
+        (spv!("top16"), z),
+    ];
+    variants.extend([
+        (spv!("nv_medium"), z),
+        (spv!("nv_short"), z),
+        (spv!("qk16"), z),
+    ]);
+    variants.extend(buckets.map(|n| (spv!("warp16"), [n, 0, 0])));
+    variants.push((spv!("nv_tiny"), z));
+    if gpu.nvidia_coop() {
+        let projections = [
+            (spv!("nv_coop32"), [140, 384, 0]),
+            (spv!("nv_coop16"), [128, 128, 0]),
+            (spv!("nv_coop32"), [128, 384, 0]),
+            (spv!("nv_coop32"), [128, 512, 1]),
+            (spv!("nv_coop16"), [512, 128, 2]),
+            (spv!("nv_coop32"), [128, 6264, 0]),
+        ];
+        // Under 16 frames the panel shader uses the same specializations.
+        variants.extend(projections.map(|(_, spec)| (spv!("nv_panel"), spec)));
+        jobs.extend(projections);
+    }
+    (jobs, variants)
+}
+// A full warp spans 128 columns. Double the tile height once there are
+// enough rows to keep the GPU busy while reusing each weight twice.
+fn nvidia_wide(gpu: &Gpu, t: u32) -> Option<(runtime::Shader, u32)> {
+    if !gpu.nvidia_tiles()
+        || gpu.precision != Precision::Fp32
+        || t <= 32
+        || gpu.properties.limits.max_compute_shared_memory_size < 36 * 1024
+    {
+        return None;
+    }
+    Some(if t <= 112 {
+        (spv!("nv_fp32_128x16"), 16)
+    } else {
+        (spv!("nv_fp32_128x32"), 32)
+    })
+}
+
 impl Encoder {
-    pub(super) fn load(r: &Reader, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
+    pub(super) fn load(checkpoint: Checkpoint, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         let h = gpu.precision == Precision::Fp16;
         let subgroup = intel(&gpu);
         ensure!(
             !int8 || (subgroup && gpu.supports_intel_int8()),
             "INT8 requires Intel FP16 subgroups and Vulkan integer dot products"
         );
-        let mut rt = Runtime::new(gpu)?;
+        let mut rt = Runtime::with_cache(gpu.clone(), pipeline_cache::Store::for_gpu(&gpu))?;
+        let (jobs, variants) = nvidia_pipelines(&gpu);
+        // SAFETY: read_weights only uploads into this runtime and never
+        // destroys or replaces its pipeline layout, device or cache.
+        let (layers, after, tp, ctc) = unsafe {
+            rt.with_precompile(&jobs, &variants, |rt| {
+                Self::read_weights(rt, checkpoint, h, int8)
+            })?
+        };
+        let integrated = gpu.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let window = (subgroup && integrated).then(idle::window).flatten();
+        if window.is_some() {
+            rt.enable_keep_alive()?;
+        }
+        let state = Arc::new(Mutex::new(State {
+            resident: rt.count(),
+            rt,
+            plans: Vec::new(),
+            active: 0,
+        }));
+        let keep_alive = window
+            .map(|duration| idle::KeepAlive::start(state.clone(), duration))
+            .transpose()?;
+        Ok(Self {
+            state,
+            keep_alive,
+            layers,
+            after,
+            tp,
+            ctc,
+            subgroup,
+            int8,
+        })
+    }
+    fn read_weights(
+        rt: &mut Runtime,
+        checkpoint: Checkpoint,
+        h: bool,
+        int8: bool,
+    ) -> Result<(Vec<Block>, Pair, Pair, Projection)> {
         rt.start_upload()?;
+        let r = &mut Parameters {
+            reader: &checkpoint.reader,
+            buf: Vec::new(),
+        };
+        // Consume the largest tensor before allocating the layer scratch.
+        let b = rt.upload(r.get("ctc.ctc_lo.bias", &[VOCAB], h)?)?;
+        let ctc = project_weights(rt, b, &checkpoint.ctc, 512, VOCAB, h, int8)?;
+        drop(checkpoint.ctc);
         let mut layers = Vec::with_capacity(70);
         for i in 0..70 {
             let p = match i {
@@ -168,34 +389,17 @@ impl Encoder {
             let fp = h && i != 49;
             let q = int8 && matches!(i,20..=39|41..=49|60..=69);
             layers.push(Block {
-                first: norm(&mut rt, r, &format!("{p}.norm1"), k)?,
-                qkv: projection(
-                    &mut rt,
-                    r,
-                    &format!("{p}.self_attn.linear_q_k_v"),
-                    k,
-                    1536,
-                    h,
-                    q,
-                )?,
-                out: projection(
-                    &mut rt,
-                    r,
-                    &format!("{p}.self_attn.linear_out"),
-                    512,
-                    512,
-                    h,
-                    q,
-                )?,
-                taps: rt.upload(&param(
-                    r,
+                first: norm(rt, r, &format!("{p}.norm1"), k)?,
+                qkv: projection(rt, r, &format!("{p}.self_attn.linear_q_k_v"), k, 1536, h, q)?,
+                out: projection(rt, r, &format!("{p}.self_attn.linear_out"), 512, 512, h, q)?,
+                taps: rt.upload(r.get(
                     &format!("{p}.self_attn.fsmn_block.weight"),
                     &[11, 512],
                     h,
                 )?)?,
-                second: norm(&mut rt, r, &format!("{p}.norm2"), 512)?,
+                second: norm(rt, r, &format!("{p}.norm2"), 512)?,
                 up: projection(
-                    &mut rt,
+                    rt,
                     r,
                     &format!("{p}.feed_forward.w_1"),
                     512,
@@ -204,7 +408,7 @@ impl Encoder {
                     q && fp,
                 )?,
                 down: projection(
-                    &mut rt,
+                    rt,
                     r,
                     &format!("{p}.feed_forward.w_2"),
                     2048,
@@ -214,25 +418,11 @@ impl Encoder {
                 )?,
             });
         }
-        let after = norm(&mut rt, r, "encoder.after_norm", 512)?;
-        let tp = norm(&mut rt, r, "encoder.tp_norm", 512)?;
-        let ctc = projection(&mut rt, r, "ctc.ctc_lo", 512, VOCAB, h, int8)?;
+        let after = norm(rt, r, "encoder.after_norm", 512)?;
+        let tp = norm(rt, r, "encoder.tp_norm", 512)?;
+
         rt.end_upload()?;
-        let resident = rt.count();
-        Ok(Self {
-            state: Mutex::new(State {
-                rt,
-                resident,
-                plans: Vec::new(),
-                active: 0,
-            }),
-            layers,
-            after,
-            tp,
-            ctc,
-            subgroup,
-            int8,
-        })
+        Ok((layers, after, tp, ctc))
     }
     pub(super) fn reserved(&self) -> u64 {
         self.state
@@ -283,7 +473,10 @@ impl Encoder {
         let att = alloc(rt, 2048, false)?;
         let context = alloc(rt, 2048, false)?;
         let memory = trace.then(|| alloc(rt, 2048, false)).transpose()?;
-        let wide = alloc(rt, 8192, false)?;
+        // Sparse FP16 contraction loads whole eight-frame tiles. A
+        // 4096-byte half row fits the existing FP32 arena for t >= 4.
+        let mut wide = rt.alloc(u64::from(capacity.max(4)) * 8192, false)?;
+        wide.size = u64::from(t.max(4)) * 8192;
         let quant = if self.int8 {
             Some([alloc(rt, 2048, false)?, alloc(rt, 4, false)?])
         } else {
@@ -306,9 +499,22 @@ impl Encoder {
             subgroup: self.subgroup,
             quant,
         };
-        // Only unquantized Intel FP16 projections read channel-major activations.
+        let intel_sg = rt.gpu.supports_intel_subgroups();
+        let intel_fp32 = intel_sg && !h;
         let interleave = self.subgroup && rt.gpu.subgroup_f16;
+        // These reductions keep the original tree for 512-wide rows.
+        // Leave the first 560-wide input and mixed precision overrides alone.
+        let intel_norm = self.subgroup || intel_fp32;
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
+        // Compile any missing wide projections alongside attention.
+        let attention_bucket = [t.next_power_of_two().max(128), 0, 0];
+        if warp && let Some((shader, _)) = nvidia_wide(&rt.gpu, t) {
+            rt.prepare_shape(
+                [(shader, [128, 384, 0]), (shader, [128, 512, 1])],
+                (spv!("warp32"), attention_bucket),
+            )?;
+        }
+        let mut pending_residual = false;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
@@ -327,11 +533,14 @@ impl Encoder {
             }
             let dst = if i < 50 { x } else { tp };
             let src = if i == 0 { input } else { dst };
+            let bindings = [src, b.first[0], b.first[1], normed, att];
             rt.dispatch(
                 "norm1",
-                if self.subgroup && i > 0 {
+                if pending_residual {
+                    spv!("intel_norm_residual16")
+                } else if intel_norm && i > 0 {
                     spv!("intel_norm", h)
-                } else if warp && h && i > 0 {
+                } else if warp && i > 0 {
                     spv!("nv_norm", h)
                 } else {
                     spv!("norm", h)
@@ -340,13 +549,16 @@ impl Encoder {
                 [
                     t,
                     b.qkv.k / 4,
-                    u32::from(interleave && i > 0 && b.qkv.scale.is_none()),
+                    u32::from((interleave || intel_fp32) && i > 0 && b.qkv.scale.is_none()),
                 ],
                 grid,
-                &[src, b.first[0], b.first[1], normed],
+                &bindings[..if pending_residual { 5 } else { 4 }],
             )?;
+            if pending_residual {
+                capture(rt, format!("layer{}", i - 1), src, false)?;
+                pending_residual = false;
+            }
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
-            let intel_attention = rt.gpu.supports_intel_subgroups();
             let short = warp && h && t <= 192;
             let medium = short && t > 128;
             if short && t <= 32 {
@@ -361,7 +573,7 @@ impl Encoder {
             } else {
                 rt.dispatch(
                     "qk",
-                    if intel_attention {
+                    if intel_sg {
                         spv!("intel_qk", h)
                     } else if short {
                         spv!("nv_short")
@@ -369,15 +581,15 @@ impl Encoder {
                         spv!("qk", h)
                     },
                     [0; 3],
-                    params,
+                    [t, 0, u32::from(interleave && b.qkv.scale.is_none())],
                     [
                         t.div_ceil(if short { 8 } else { 16 }),
-                        t.div_ceil(if short || intel_attention { 8 } else { 16 }),
+                        t.div_ceil(if short || intel_sg { 8 } else { 16 }),
                         4,
                     ],
                     &[qkv, scores],
                 )?;
-                if intel_attention {
+                if intel_sg {
                     // Bucket by 32 keys to limit pipeline variants. Above 192
                     // frames keep the streaming version to bound register use.
                     let (shader, spec) = if t <= 192 {
@@ -407,7 +619,7 @@ impl Encoder {
                         // Preserve every key. Bucket the shared softmax row so short
                         // utterances can keep more warps resident on the SM.
                         if warp && !medium {
-                            [t.next_power_of_two().max(128), 0, 0]
+                            attention_bucket
                         } else {
                             [0; 3]
                         },
@@ -440,51 +652,103 @@ impl Encoder {
                     &[qkv, b.taps, context, dst],
                 )?;
             }
+            let sparse_ffn = intel_fp32 || (interleave && b.up.h && b.up.scale.is_none());
             rt.dispatch(
                 "norm2",
-                if self.subgroup {
+                if intel_norm {
                     spv!("intel_norm", b.up.h)
-                } else if warp && b.up.h {
+                } else if warp && (!h || b.up.h) {
                     spv!("nv_norm", b.up.h)
                 } else {
                     spv!("norm", b.up.h)
                 },
                 [0; 3],
-                [
-                    t,
-                    128,
-                    u32::from(interleave && b.up.h && b.up.scale.is_none()),
-                ],
+                [t, 128, u32::from(sparse_ffn)],
                 grid,
                 &[dst, b.second[0], b.second[1], normed],
             )?;
-            if interleave && b.up.h && b.up.scale.is_none() {
+            if sparse_ffn {
                 // Both projections share the same precision and quantization.
                 // FSMN has consumed context. Reuse it for 512 mask words per
                 // eight frames (2048 * ceil(t/8) bytes fits even at t = 1).
                 let tiles = t.div_ceil(8);
                 rt.dispatch(
                     "ffn_up_relu",
-                    spv!("sparse_up"),
-                    [128, 512, 1],
+                    if h {
+                        spv!("sparse_up")
+                    } else {
+                        spv!("sparse_up32")
+                    },
+                    if h { [0; 3] } else { [128, 512, 1] },
                     params,
-                    [32, tiles, 1],
+                    if h {
+                        [64, t.div_ceil(16), 1]
+                    } else {
+                        [32, tiles, 1]
+                    },
                     &[normed, b.up.w, b.up.b, wide, context],
                 )?;
                 rt.dispatch(
                     "ffn_down",
-                    spv!("sparse_down"),
+                    if h {
+                        spv!("sparse_down")
+                    } else {
+                        spv!("sparse_down32")
+                    },
                     [0; 3],
                     params,
                     [8, tiles, 1],
                     &[wide, b.down.w, b.down.b, att, context],
                 )?;
-                rt.dispatch("residual", spv!("add16"), [0; 3], params, grid, &[att, dst])?;
+                // Let the next layer's norm read the rounded FP16 FFN
+                // output from att and update the FP32 residual in place.
+                // The stage boundaries have separate normalization passes.
+                if h && i != 49 && i + 1 < self.layers.len() {
+                    pending_residual = true;
+                } else {
+                    rt.dispatch(
+                        "residual",
+                        spv!("add", h),
+                        [0; 3],
+                        params,
+                        grid,
+                        &[att, dst],
+                    )?;
+                }
             } else {
                 linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
-                linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+                if warp
+                    && !h
+                    && t >= 2
+                    && rt.gpu.properties.limits.max_compute_work_group_invocations >= 256
+                    && rt.gpu.properties.limits.max_compute_work_group_size[0] >= 256
+                {
+                    // After FSMN, QKV can hold one aligned active-channel list
+                    // per row pair: 2052 * ceil(t / 2) <= 1536 * t for t >= 2.
+                    let pairs = t.div_ceil(2);
+                    rt.dispatch(
+                        "ffn_active",
+                        spv!("nv_active"),
+                        [0; 3],
+                        params,
+                        [pairs, 1, 1],
+                        &[wide, qkv],
+                    )?;
+                    rt.dispatch(
+                        "ffn_down",
+                        spv!("nv_sparse"),
+                        [0; 3],
+                        params,
+                        [8, pairs, 1],
+                        &[wide, b.down.w, b.down.b, qkv, dst],
+                    )?;
+                } else {
+                    linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
+                }
             }
-            capture(rt, format!("layer{i}"), dst, false)?;
+            if !pending_residual {
+                capture(rt, format!("layer{i}"), dst, false)?;
+            }
         }
         rt.dispatch(
             "tp_norm",
@@ -548,13 +812,16 @@ impl Encoder {
             *active = slot;
             rt.select(slot);
         } else {
-            if plans.len() == runtime::PLAN_COUNT {
-                plans.clear();
-            }
             if plans.is_empty() {
                 rt.truncate(*resident);
             }
-            *active = plans.len();
+            // Streaming utterances share partial lengths but have different
+            // endings. Keep the hot partials when a new ending fills the cache.
+            *active = if plans.len() == runtime::PLAN_COUNT {
+                rt.least_recent()
+            } else {
+                plans.len()
+            };
             let mut p =
                 match self.record(rt, t, trace.is_some(), logits, false, (*active, *resident)) {
                     Ok(p) => p,
@@ -566,7 +833,14 @@ impl Encoder {
             if !cache {
                 p.t = 0;
             }
-            plans.push(p);
+            if *active == plans.len() {
+                plans.push(p);
+            } else {
+                // Slot zero records the actual shared allocation size even
+                // when replaced by a shorter utterance.
+                p.capacity = plans[0].capacity;
+                plans[*active] = p;
+            }
         }
         let p = &plans[*active];
         rt.write(p.input, 0, bytemuck::cast_slice(input))?;
@@ -607,6 +881,9 @@ impl Encoder {
                 ids.iter().all(|&id| id < VOCAB),
                 "invalid token or nonfinite logits"
             );
+            if let Some(worker) = &self.keep_alive {
+                worker.arm();
+            }
             Ok(Output::Ids(ids))
         }
     }
@@ -726,7 +1003,11 @@ impl Linear {
         } else if sg {
             rt.dispatch(
                 label,
-                if narrow_sg && rt.gpu.subgroup_f16 {
+                if !p.h && p.k == 512 && matches!(p.n, 512 | 1536) {
+                    // FP32 attention output and all but the first QKV have
+                    // channel-major inputs. The CTC input remains row-major.
+                    spv!("compact32")
+                } else if narrow_sg && rt.gpu.subgroup_f16 {
                     // QKV and both FFN stages use the compact channel-major
                     // kernel. Only attention output can use paired row loads.
                     if t <= 96 || p.n != 512 || p.k != 512 {
@@ -744,7 +1025,16 @@ impl Linear {
                 subgroup_grid,
                 &[x, p.w, p.b, y],
             )?;
-        } else if p.h && rt.gpu.nvidia_coop() && t >= 16 && p.n.is_multiple_of(32) {
+        } else if p.h && rt.gpu.nvidia_coop() && t < 16 {
+            rt.dispatch(
+                label,
+                spv!("nv_panel"),
+                spec,
+                params,
+                [p.n / 8, t.div_ceil(4), 1],
+                &[x, p.w, p.b, y, residual.unwrap_or(x)],
+            )?;
+        } else if p.h && rt.gpu.nvidia_coop() {
             // The 512-column projections need more independent warps.
             // Wider projections reuse each 16x16 input tile four times.
             let (shader, cols) = if p.n == 512 {
@@ -760,13 +1050,26 @@ impl Linear {
                 [p.n / cols, t.div_ceil(16), 1],
                 &[x, p.w, p.b, y, residual.unwrap_or(x)],
             )?;
+        } else if p.k == 512
+            && matches!(p.n, 1536 | 2048)
+            && let Some((shader, rows)) = nvidia_wide(&rt.gpu, t)
+        {
+            rt.dispatch(
+                label,
+                shader,
+                spec,
+                params,
+                [p.n / 128, t.div_ceil(rows), 1],
+                &[x, p.w, p.b, y, residual.unwrap_or(x)],
+            )?;
         } else {
             // At 81..=104 frames the wide projections have only 6-7 row
             // groups. Eight-row tiles improve occupancy here, but repeat
             // weight loads on longer sequences. Keep 16 rows for the CTC.
-            let short_fp16 = p.h && (t <= 32 || (81..=104).contains(&t));
+            let short = (t <= 32 && (p.h || rt.gpu.precision == Precision::Fp32))
+                || (p.h && (81..=104).contains(&t));
             let narrow = rt.gpu.nvidia_tiles()
-                && (p.n == 512 || (short_fp16 && p.n <= 2048))
+                && (p.n == 512 || (short && p.n <= 2048))
                 && p.k.is_multiple_of(32)
                 && rt.gpu.properties.limits.max_compute_shared_memory_size >= 18432;
             rt.dispatch(
@@ -832,7 +1135,7 @@ pub fn vulkan_gemm(
         }
     };
     let x = rt.upload(&ones(m * k))?;
-    let w = rt.upload(&ones(k * n))?;
+    let w = upload_weights(&mut rt, &ones(k * n), k, n, h)?;
     let b = rt.upload(&vec![0; n * if h { 2 } else { 4 }])?;
     rt.end_upload()?;
     let y = rt.alloc((m * n * if h { 2 } else { 4 }) as u64, false)?;

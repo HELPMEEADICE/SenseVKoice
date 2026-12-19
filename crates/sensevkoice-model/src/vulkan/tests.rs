@@ -3,6 +3,27 @@
 use super::*;
 use sensevkoice_core::Device;
 
+#[test]
+fn ctc_padding_preserves_each_row_and_clears_stale_bytes() {
+    for size in [2, 4] {
+        for rows in [1, 5] {
+            let width = VOCAB * size;
+            let len = width * rows;
+            let mut buf: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let src = buf.clone();
+            if rows == 1 {
+                buf.resize(len + 100, 255);
+            }
+            let used = pad_vocab(&mut buf, len, size);
+            assert_eq!(used, rows * (width + size));
+            for (i, row) in buf[..used].chunks_exact(width + size).enumerate() {
+                assert_eq!(&row[..width], &src[i * width..(i + 1) * width]);
+                assert!(row[width..].iter().all(|&x| x == 0));
+            }
+        }
+    }
+}
+
 fn for_device(mut check: impl FnMut(Arc<Gpu>) -> Result<()>) -> Result<()> {
     let index = std::env::var("SVK_TEST_GPU")
         .unwrap_or_else(|_| "0".to_owned())
@@ -30,6 +51,13 @@ fn partial_projection_tiles() -> Result<()> {
             (512, 25056),
         ] {
             vulkan_gemm(gpu.clone(), 17, k, n, 2)?;
+            if gpu.nvidia_tiles() && gpu.precision == Precision::Fp32 && matches!(n, 1536 | 2048) {
+                // Check both FP32 tile boundaries and the 560-wide first
+                // projection, which needs the original K tail handling.
+                for t in [32, 33, 112, 113, 171] {
+                    vulkan_gemm(gpu.clone(), t, k, n, 1)?;
+                }
+            }
             if gpu.precision == Precision::Fp16 && k == 512 && matches!(n, 512 | 1536 | 2048) {
                 // NVIDIA switches tile height at 81/105. Intel attention
                 // output switches from compact to paired loads at 97.
@@ -200,9 +228,9 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
     let index = std::env::var("SVK_TEST_GPU")
         .unwrap_or_else(|_| "0".to_owned())
         .parse()?;
-    let gpu = sensevkoice_backend::open(&Device::Vulkan(index), Precision::Fp32)?;
+    let (model, gpu) = Model::open_vulkan(dir, &Device::Vulkan(index), Precision::Fp32, false)?;
     let timestamps = gpu.timestamp_bits > 0;
-    let model = Model::load_vulkan(dir, gpu, false)?;
+    drop(gpu);
     let first = predict(&model, &x)?;
     let collapse = |mut ids: Vec<usize>| {
         ids.dedup();
@@ -255,7 +283,7 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
     // Exceed the recording cache on ordinary validation samples, then
     // revisit the full shape to check eviction and deterministic replay.
     let limit = runtime::PLAN_COUNT.min(x.frames - 1);
-    for delta in [0, 1, 2, 3, 1, 0].into_iter().chain(4..=limit).chain([0]) {
+    for delta in [0, 1, 2, 3, 1].into_iter().chain(4..=limit).chain([0]) {
         let frames = x.frames - delta;
         let shortened = Features {
             frames,
@@ -266,6 +294,20 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
             assert_eq!(prediction, first);
         }
         assert_eq!(prediction.len(), frames + 4);
+    }
+    if limit == runtime::PLAN_COUNT {
+        // Revisiting length -1 kept it hot. The two misses replaced slot
+        // zero and then length -2, without discarding the shared arena.
+        let Engine::Vulkan(encoder) = &model.engine else {
+            unreachable!()
+        };
+        let state = encoder.state.lock().unwrap();
+        let t = x.frames as u32 + 4;
+        assert_eq!(state.plans.len(), runtime::PLAN_COUNT);
+        assert_eq!(state.plans[0].t, t - limit as u32);
+        assert!(state.plans[0].capacity >= t);
+        assert!(state.plans.iter().any(|p| p.t == t - 1));
+        assert!(!state.plans.iter().any(|p| p.t == t - 2));
     }
     if timestamps {
         for _ in 0..2 {
@@ -472,12 +514,38 @@ fn interleaved_projections_match_row_major() -> Result<()> {
         let lhs = rt.read(expected, size as usize)?;
         let rhs = rt.read(actual, size as usize)?;
         for (i, x) in lhs.as_chunks::<8>().0.iter().enumerate() {
-            let j = if n == 2048 {
+            let row = i / (n / 4);
+            let col = i % (n / 4);
+            let j = if n == 1536 && col < 256 && (row | 7) < t {
+                ((row & !7) + col / 32) * 384 + col % 32 * 8 + row % 8
+            } else if n == 2048 {
                 i % (n / 4) * t + i / (n / 4)
             } else {
                 i
             };
             assert_eq!(x, &rhs[j * 8..j * 8 + 8], "{k}x{n} vector {i}");
+        }
+        if n == 1536 {
+            let bytes = 4 * t * t * 4;
+            let row_scores = rt.alloc(bytes as u64, true)?;
+            let packed_scores = rt.alloc(bytes as u64, true)?;
+            rt.begin(false)?;
+            for (input, output, flag) in [(expected, row_scores, 0), (actual, packed_scores, 1)] {
+                rt.dispatch(
+                    "qk",
+                    spv!("intel_qk16"),
+                    [0; 3],
+                    [t as u32, 0, flag],
+                    [t.div_ceil(16) as u32, t.div_ceil(8) as u32, 4],
+                    &[input, output],
+                )?;
+            }
+            rt.finish()?;
+            rt.submit()?;
+            ensure!(
+                rt.read(row_scores, bytes)? == rt.read(packed_scores, bytes)?,
+                "packed attention mismatch"
+            );
         }
     }
     Ok(())
@@ -486,15 +554,48 @@ fn interleaved_projections_match_row_major() -> Result<()> {
 #[test]
 #[ignore = "requires Intel FP16 subgroups"]
 fn sparse_ffn_matches_compact() -> Result<()> {
-    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
-    ensure!(intel(&gpu) && gpu.subgroup_f16, "Intel FP16 required");
+    check_sparse_ffn(Precision::Fp16)
+}
+
+#[test]
+#[ignore = "requires Intel FP32 subgroups"]
+fn sparse_ffn_matches_wide() -> Result<()> {
+    check_sparse_ffn(Precision::Fp32)
+}
+
+fn check_sparse_ffn(precision: Precision) -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), precision)?;
+    let half = precision == Precision::Fp16;
+    ensure!(
+        gpu.precision == precision && gpu.supports_intel_subgroups(),
+        "Intel subgroups required"
+    );
+    ensure!(
+        !half || (intel(&gpu) && gpu.subgroup_f16),
+        "Intel FP16 required"
+    );
+    let dense = if half {
+        spv!("compact")
+    } else {
+        spv!("wide32")
+    };
+    let encode = |values: Vec<f32>| {
+        if half {
+            let bits: Vec<u16> = values
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect();
+            bytemuck::cast_slice(&bits).to_vec()
+        } else {
+            bytemuck::cast_slice(&values).to_vec()
+        }
+    };
     let mut rt = Runtime::new(gpu)?;
     rt.start_upload()?;
     let mut upload = |len: usize, pattern: fn(usize) -> i32| {
-        let bits: Vec<_> = (0..len)
-            .map(|i| f16::from_f32(pattern(i) as f32 / 256.).to_bits())
-            .collect();
-        rt.upload(bytemuck::cast_slice(&bits))
+        rt.upload(&encode(
+            (0..len).map(|i| pattern(i) as f32 / 256.).collect(),
+        ))
     };
     // Alternate empty 16-channel blocks with different active bits per frame.
     let up = upload(512 * 2048, |i| {
@@ -509,28 +610,53 @@ fn sparse_ffn_matches_compact() -> Result<()> {
     let down = upload(2048 * 512, |i| (i * 37 % 239) as i32 - 119)?;
     let down_bias = upload(512, |i| (i % 11) as i32 - 5)?;
     rt.end_upload()?;
-    for t in [1u32, 17, 39] {
-        // One-hot inputs in channel-major order. Only the last frame sets bit 2047.
-        let mut input = vec![0u16; t as usize * 512];
+    for t in [1u32, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 39] {
+        // One-hot inputs in the layout produced by norm2. Only the last frame sets bit 2047.
+        let mut input = vec![0.; t as usize * 512];
         for frame in 0..t {
             let k = t - 1 - frame;
-            input[((k / 4 * t + frame) * 4 + k % 4) as usize] = f16::ONE.to_bits();
+            let offset = if half {
+                (k / 4 * t + frame) * 4 + k % 4
+            } else {
+                frame * 512 + k
+            };
+            input[offset as usize] = 1.;
         }
-        let bytes = u64::from(t) * 1024;
+        let mut packed = vec![0.; input.len()];
+        for (i, values) in input.as_chunks::<4>().0.iter().enumerate() {
+            let offset = (i % 128 * t as usize + i / 128) * 4;
+            packed[offset..offset + 4].copy_from_slice(values);
+        }
+        let input = encode(input);
+        let bytes = input.len() as u64;
         let x = rt.alloc(bytes, true)?;
-        rt.write(x, 0, bytemuck::cast_slice(&input))?;
+        rt.write(x, 0, &input)?;
+        let sparse_input = if half {
+            x
+        } else {
+            let buf = rt.alloc(bytes, true)?;
+            rt.write(buf, 0, &encode(packed))?;
+            buf
+        };
         let wide = rt.alloc(4 * bytes, true)?;
-        let sparse_wide = rt.alloc(4 * bytes, true)?;
+        let sparse_wide = rt.alloc(
+            if half {
+                u64::from(t.next_multiple_of(8)) * 4096
+            } else {
+                4 * bytes
+            },
+            true,
+        )?;
         let expected = rt.alloc(bytes, true)?;
         let actual = rt.alloc(bytes, true)?;
-        let masks = rt.alloc(2 * bytes, false)?;
+        let masks = rt.alloc(2048 * u64::from(t), false)?;
         let params = [t, 0, 0];
         let up_grid = [32, t.div_ceil(8), 1];
         let down_grid = [8, t.div_ceil(8), 1];
         rt.begin(false)?;
         rt.dispatch(
             "up",
-            spv!("compact"),
+            dense,
             [128, 512, 1],
             params,
             up_grid,
@@ -538,7 +664,7 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         )?;
         rt.dispatch(
             "down",
-            spv!("compact"),
+            dense,
             [512, 128, 0],
             params,
             down_grid,
@@ -546,15 +672,27 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         )?;
         rt.dispatch(
             "sparse_up",
-            spv!("sparse_up"),
-            [128, 512, 1],
+            if half {
+                spv!("sparse_up")
+            } else {
+                spv!("sparse_up32")
+            },
+            if half { [0; 3] } else { [128, 512, 1] },
             params,
-            up_grid,
-            &[x, up, up_bias, sparse_wide, masks],
+            if half {
+                [64, t.div_ceil(16), 1]
+            } else {
+                up_grid
+            },
+            &[sparse_input, up, up_bias, sparse_wide, masks],
         )?;
         rt.dispatch(
             "sparse_down",
-            spv!("sparse_down"),
+            if half {
+                spv!("sparse_down")
+            } else {
+                spv!("sparse_down32")
+            },
             [0; 3],
             params,
             down_grid,
@@ -565,6 +703,29 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         for (stage, a, b) in [("up", wide, sparse_wide), ("down", expected, actual)] {
             let lhs = rt.read(a, a.size as usize)?;
             let rhs = rt.read(b, b.size as usize)?;
+            if half && stage == "up" {
+                // The dense path interleaves groups of four channels over
+                // time. The sparse path interleaves eight rows per channel.
+                let dense = lhs.as_chunks::<2>().0;
+                for (i, v) in rhs.as_chunks::<2>().0.iter().enumerate() {
+                    let row = i / (2048 * 8) * 8 + i % 8;
+                    let col = i / 8 % 2048;
+                    if row < t as usize {
+                        assert_eq!(v, &dense[(col / 4 * t as usize + row) * 4 + col % 4]);
+                    } else {
+                        assert_eq!(v, &[0; 2]);
+                    }
+                }
+                continue;
+            }
+            if !half && stage == "up" {
+                // wide32 stores rows. The sparse expansion stores channels.
+                let vectors = rhs.as_chunks::<16>().0;
+                for (i, v) in lhs.as_chunks::<16>().0.iter().enumerate() {
+                    assert_eq!(v, &vectors[(i % 512) * t as usize + i / 512]);
+                }
+                continue;
+            }
             let diff = lhs.iter().zip(&rhs).position(|(a, b)| a != b);
             ensure!(diff.is_none(), "{stage} T={t} mismatch at byte {diff:?}");
         }
@@ -597,7 +758,7 @@ fn cooperative_projection_tiles() -> Result<()> {
         rt.start_upload()?;
         let mut x = rt.upload(bytemuck::cast_slice(&bits(171 * k)))?;
         let p = Projection {
-            w: rt.upload(bytemuck::cast_slice(&bits(k * n)))?,
+            w: upload_weights(&mut rt, bytemuck::cast_slice(&bits(k * n)), k, n, true)?,
             b: rt.upload(bytemuck::cast_slice(&bits(n)))?,
             k: k as u32,
             n: n as u32,
@@ -605,7 +766,7 @@ fn cooperative_projection_tiles() -> Result<()> {
             scale: None,
         };
         rt.end_upload()?;
-        for t in [16, 17, 33, 87, 171] {
+        for t in [1, 5, 15, 16, 17, 33, 87, 171] {
             let linear = Linear {
                 t: t as u32,
                 subgroup: false,
@@ -679,6 +840,166 @@ fn local_softmax_preserves_scores() -> Result<()> {
             rt.read(actual, bytes.len())? == rt.read(expected, bytes.len())?,
             "T={t} softmax mismatch"
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NVIDIA Vulkan compute"]
+fn nvidia_sparse_down_matches_dense() -> Result<()> {
+    for_device(|gpu| {
+        if !gpu.nvidia_tiles() || gpu.subgroup != 32 || gpu.precision != Precision::Fp32 {
+            return Ok(());
+        }
+        let mut rt = Runtime::new(gpu)?;
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 37 % 251) as f32 - 124.) / 127.345)
+                .collect::<Vec<_>>()
+        };
+        rt.start_upload()?;
+        let w = rt.upload(bytemuck::cast_slice(&data(2048 * 512)))?;
+        let b = rt.upload(bytemuck::cast_slice(&data(512)))?;
+        rt.end_upload()?;
+        for t in [2u32, 3, 17, 87, 171] {
+            let rows = t as usize;
+            let mut wide = vec![0f32; rows * 2048];
+            for (i, row) in wide.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+                let n = [0, 1, 15, 16, 17, 2048, 123, 0][(i / 2) % 8];
+                row[0] = -0.;
+                for j in (i % 2..n).step_by(2) {
+                    row[2047 - (j * 379) % 2048] = (j + 1) as f32 / 2048.;
+                }
+                if i == 2 {
+                    row[2047] = f32::from_bits(1);
+                }
+            }
+            let pairs = t.div_ceil(2);
+            let x = rt.alloc(t as u64 * 8192, true)?;
+            let idx = rt.alloc(t as u64 * 6144, true)?;
+            let y = rt.alloc(t as u64 * 2048, false)?;
+            let expected = rt.alloc(y.size, true)?;
+            let actual = rt.alloc(y.size, true)?;
+            rt.write(x, 0, bytemuck::cast_slice(&wide))?;
+            for dst in [expected, actual] {
+                rt.write(dst, 0, bytemuck::cast_slice(&data(rows * 512)))?;
+            }
+            rt.begin(false)?;
+            let params = [t, 0, 0];
+            rt.dispatch(
+                "dense",
+                spv!("nv32"),
+                [512, 128, 2],
+                params,
+                [8, t.div_ceil(8), 1],
+                &[x, w, b, y, expected],
+            )?;
+            rt.dispatch(
+                "ffn_active",
+                spv!("nv_active"),
+                [0; 3],
+                params,
+                [pairs, 1, 1],
+                &[x, idx],
+            )?;
+            rt.dispatch(
+                "ffn_down",
+                spv!("nv_sparse"),
+                [0; 3],
+                params,
+                [8, pairs, 1],
+                &[x, w, b, idx, actual],
+            )?;
+            rt.finish()?;
+            rt.submit()?;
+            let raw = rt.read(idx, pairs as usize * 2052 * 4)?;
+            let words = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect::<Vec<_>>();
+            for (pair, list) in wide.chunks(4096).zip(words.as_chunks::<2052>().0) {
+                let channels: Vec<_> = (0..2048u32)
+                    .filter(|&k| {
+                        pair.as_chunks::<2048>()
+                            .0
+                            .iter()
+                            .any(|r| r[k as usize] != 0.)
+                    })
+                    .collect();
+                assert_eq!(list[0] as usize, channels.len());
+                assert_eq!(&list[4..4 + channels.len()], channels);
+            }
+            let dense = rt.read(expected, rows * 2048)?;
+            let sparse = rt.read(actual, rows * 2048)?;
+            assert_eq!(
+                dense.iter().zip(&sparse).position(|(a, b)| a != b),
+                None,
+                "first differing byte at {t} frames"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Intel FP16 subgroups"]
+fn intel_norm_residual_matches_separate_dispatches() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
+    ensure!(intel(&gpu) && gpu.subgroup_f16, "Intel FP16 required");
+    let mut rt = Runtime::new(gpu)?;
+    let t = 171;
+    let len = t as usize * 512;
+    let mut buffer = |data: &[u8]| {
+        let b = rt.alloc(data.len() as u64, true)?;
+        rt.write(b, 0, data)?;
+        Ok::<_, anyhow::Error>(b)
+    };
+    let sample = |i: usize| (i.wrapping_mul(7919) % 499) as f32 / 173. - 1.;
+    let x: Vec<_> = (0..len).map(sample).collect();
+    let add: Vec<_> = (0..len)
+        .map(|i| f16::from_f32(sample(i + 127)).to_bits())
+        .collect();
+    let w = buffer(bytemuck::cast_slice(&x[..512]))?;
+    let bias = buffer(bytemuck::cast_slice(&x[256..768]))?;
+    let residual = buffer(bytemuck::cast_slice(&add))?;
+    let a = buffer(bytemuck::cast_slice(&x))?;
+    let b = buffer(bytemuck::cast_slice(&x))?;
+    let reference = rt.alloc(residual.size, true)?;
+    let fused = rt.alloc(residual.size, true)?;
+    // Exercise both the interleaved layout and the row-major INT8 input.
+    for flags in [1, 0] {
+        let grid = [t, 1, 1];
+        let params = [t, 128, flags];
+        rt.begin(false)?;
+        rt.dispatch("add", spv!("add16"), [0; 3], params, grid, &[residual, a])?;
+        rt.dispatch(
+            "norm",
+            spv!("intel_norm16"),
+            [0; 3],
+            params,
+            grid,
+            &[a, w, bias, reference],
+        )?;
+        rt.dispatch(
+            "fused",
+            spv!("intel_norm_residual16"),
+            [0; 3],
+            params,
+            grid,
+            &[b, w, bias, fused, residual],
+        )?;
+        rt.finish()?;
+        rt.submit()?;
+        for (left, right) in [(a, b), (reference, fused)] {
+            let bytes = left.size as usize;
+            ensure!(
+                rt.read(left, bytes)? == rt.read(right, bytes)?,
+                "flags {flags}"
+            );
+        }
     }
     Ok(())
 }

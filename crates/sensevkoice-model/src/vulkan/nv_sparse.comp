@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Each warp computes two rows by 64 columns with ordered FP32 FMAs.
+// Weight validation guarantees that a skipped zero product is finite.
+RO(0,float,a); RO(1,vec2,b); RO(2,vec2,bias); RO(3,uint,indices); RW(4,vec2,res);
+layout(local_size_x=32) in;
+void main(){
+    uint col=id.x, row=g.y*2, next=min(row+1,t-1);
+    vec2 x=vec2(0), y=vec2(0);
+    uint src=g.y*2052;
+    uint count=indices[src];
+    uint i=0;
+    // Expose independent index and weight loads for a full group.
+    for(;i+16<=count;i+=16){
+        unroll_for(uint m=0;m<16;m++){
+            uint k=indices[src+4+i+m];
+            vec2 w=b[k*256+col];
+            x=fma(vec2(a[row*2048+k]),w,x);
+            y=fma(vec2(a[next*2048+k]),w,y);
+        }
+    }
+    for(;i<count;i++){
+        uint k=indices[src+4+i];
+        vec2 w=b[k*256+col];
+        x=fma(vec2(a[row*2048+k]),w,x);
+        y=fma(vec2(a[next*2048+k]),w,y);
+    }
+    res[row*256+col]+=x+bias[col];
+    if(row+1<t) res[next*256+col]+=y+bias[col];
+}

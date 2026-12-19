@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::{Dtype, tensor::Metadata};
 use sensevkoice_backend::Gpu;
-use sensevkoice_core::{Features, Language, Logits, Precision};
+use sensevkoice_core::{Device, Features, Language, Logits, Precision};
 use std::sync::Arc;
 use std::{
     fs::File,
@@ -110,10 +110,20 @@ impl Reader {
         file.read_exact(out)?;
         Ok(())
     }
-    fn raw(&self, key: &str, shape: &[usize]) -> Result<(Vec<u8>, Dtype)> {
+    fn raw<'a>(
+        &self,
+        key: &str,
+        shape: &[usize],
+        buf: &'a mut Vec<u8>,
+    ) -> Result<(&'a [u8], Dtype)> {
         let (dtype, lo, len) = self.tensor(key, shape)?;
-        let mut raw = vec![0; len];
-        self.read(lo, &mut raw)?;
+        // Reuse initialized storage across differently sized projections. Only
+        // expose the current tensor, never the stale tail of a larger one.
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        let raw = &mut buf[..len];
+        self.read(lo, raw)?;
         let finite = if dtype == Dtype::F16 {
             raw.as_chunks::<2>().0.iter().fold(true, |ok, &b| {
                 ok & (u16::from_le_bytes(b) & 0x7c00 != 0x7c00)
@@ -154,7 +164,8 @@ impl Reader {
             self.read_f32(key, lo, len, &mut out)?;
             return Ok(out);
         }
-        let (bytes, _) = self.raw(key, shape)?;
+        let mut buf = Vec::new();
+        let (bytes, _) = self.raw(key, shape, &mut buf)?;
         Ok(bytes
             .as_chunks::<2>()
             .0
@@ -218,16 +229,47 @@ impl Model {
             engine: Engine::Cpu(Box::new(cpu::Encoder::load(&r)?)),
         })
     }
+    /// Read and validate the final projection while the Vulkan loader
+    /// initializes. Never use a packed checkpoint after an FP32 fallback.
+    pub fn open_vulkan(
+        dir: &Path,
+        device: &Device,
+        precision: Precision,
+        int8: bool,
+    ) -> Result<(Self, Arc<Gpu>)> {
+        let (gpu, pending) = std::thread::scope(|scope| {
+            let pending = std::thread::Builder::new()
+                .spawn_scoped(scope, || vulkan::Checkpoint::open(dir, precision));
+            let gpu = sensevkoice_backend::open(device, precision);
+            (gpu, pending.map(|worker| worker.join()))
+        });
+        let gpu = gpu?;
+        // Discard speculative data (including any read error) before
+        // opening a different file for a device without half support.
+        let model = if let Ok(result) = pending
+            && gpu.precision == precision
+        {
+            let checkpoint =
+                result.map_err(|_| anyhow::anyhow!("checkpoint reader panicked"))??;
+            Self::from_checkpoint(checkpoint, gpu.clone(), int8)?
+        } else {
+            Self::load_vulkan(dir, gpu.clone(), int8)?
+        };
+        Ok((model, gpu))
+    }
     pub fn load_vulkan(dir: &Path, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
-        let half = gpu.precision == Precision::Fp16;
+        let checkpoint = vulkan::Checkpoint::open(dir, gpu.precision)?;
+        Self::from_checkpoint(checkpoint, gpu, int8)
+    }
+
+    fn from_checkpoint(checkpoint: vulkan::Checkpoint, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         ensure!(
-            !int8 || (half && gpu.properties.vendor_id == 0x8086),
+            !int8 || (gpu.precision == Precision::Fp16 && gpu.properties.vendor_id == 0x8086),
             "Intel INT8 requires Intel Vulkan FP16"
         );
-        let r = Reader::open(dir, half)?;
         Ok(Self {
-            embedding: r.values("embed.weight", &[16, INPUT])?,
-            engine: Engine::Vulkan(Box::new(vulkan::Encoder::load(&r, gpu, int8)?)),
+            embedding: checkpoint.reader.values("embed.weight", &[16, INPUT])?,
+            engine: Engine::Vulkan(Box::new(vulkan::Encoder::load(checkpoint, gpu, int8)?)),
         })
     }
     pub fn profile_encoder(&self) -> Result<std::collections::BTreeMap<&'static str, f64>> {
@@ -425,7 +467,7 @@ mod tests {
         assert!(reader.values("0", &[2]).is_err());
         assert!(reader.values("absent", &[1]).is_err());
         assert!(reader.values("916", &[1]).is_err());
-        assert!(reader.raw("916", &[1]).is_err());
+        assert!(reader.raw("916", &[1], &mut Vec::new()).is_err());
         std::fs::write(&half, build(true, "wrong")?)?;
         assert!(Reader::open(&dir, true).is_err());
         std::fs::write(&half, build(true, "sensevkoice-v1-fp16")?)?;

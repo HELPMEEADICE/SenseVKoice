@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Fewer than 16 rows cannot fill a cooperative matrix. A lane follows
+// contiguous groups of 16 weights for one output column. Keep the scalar
+// FMA sequence and bias/activation rounding of gemm.comp.
+layout(constant_id=0) const uint K=128;
+layout(constant_id=1) const uint N=128;
+layout(constant_id=2) const uint mode=0;
+RO(0,V,a); RO(1,V,b); RO(2,float16_t,bias); RW(3,float16_t,y); RW(4,float,res);
+layout(local_size_x=8,local_size_y=4) in;
+void main(){
+    if(id.y>=t) return;
+    uint panel=g.x*K*8+gl_LocalInvocationID.x*4;
+    float acc=0.;
+    // Issue four independent fragment loads before advancing along K.
+    // Only the 560-wide input has a partial final group of fragments.
+    for(uint outer=0;outer<K;outer+=16){
+        unroll_for(uint tile=0;tile<4;tile++){
+            uint h=outer+tile*4;
+            if(K%16!=0 && h>=K) break;
+            unroll_for(uint u=0;u<4;u++){
+                vec4 w=vec4(b[panel+h*8+u]);
+                vec4 v=vec4(a[id.y*K+h+u]);
+                unroll_for(uint i=0;i<4;i++) acc=fma(v[i],w[i],acc);
+            }
+        }
+    }
+    uint dst=id.y*N*4+id.x;
+    float v=acc+float(bias[id.x]);
+    if(mode==2) res[dst]+=float(float16_t(v));
+    else y[dst]=float16_t(mode==1?max(v,0.):v);
+}

@@ -138,8 +138,7 @@ impl Session {
         })
     }
     fn gpu(c: &RecognizerConfig) -> Result<Self> {
-        let gpu = sensevkoice_backend::open(&c.device, c.precision)?;
-        let model = Model::load_vulkan(&c.model_dir, gpu.clone(), c.intel_int8)?;
+        let (model, gpu) = Model::open_vulkan(&c.model_dir, &c.device, c.precision, c.intel_int8)?;
         Ok(Self {
             model,
             backend: "vulkan",
@@ -233,12 +232,17 @@ impl Recognizer {
     ) -> Result<Transcript> {
         let start = Instant::now();
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        // segments() validates the full slice. In particular, streaming
+        // partials can borrow their growing 16 kHz prefix without copying it.
+        if rate == audio::RATE as u32 {
+            return self.run(samples, start, cancel);
+        }
         let pcm = audio::resample(samples, rate)?;
         self.run(&pcm, start, cancel)
     }
     fn run(&self, pcm: &[f32], start: Instant, cancel: &AtomicBool) -> Result<Transcript> {
         let c = &self.config;
-        let ranges = audio::segments(pcm, 16000 * c.segment_seconds, None)?;
+        let ranges = audio::segments(pcm, audio::RATE * c.segment_seconds, None)?;
         let mut prep = start.elapsed();
         let mut infer = Duration::ZERO;
         let mut decode = Duration::ZERO;

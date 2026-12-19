@@ -2,18 +2,23 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 // K and N in units of 4 scalars. One lane computes ROWS x 4.
-// 64 columns by 16 rows, or 8 rows for narrow NVIDIA projections.
+// COLS x 4 threads compute 4*COLS columns by 4*ROWS rows.
+// A full tile stages 4*STEP K channels. STEP must divide K.
+#ifndef COLS
+#define COLS 16
+#endif
+#define GROUP (4*COLS)
+#define STEP (COLS/ROWS)
 layout(constant_id=0) const uint K=128;
 layout(constant_id=1) const uint N=128;
 layout(constant_id=2) const uint mode=0; // 1: ReLU, 2: round then add to residual
 RO(0,V,a); RO(1,V,b); RO(2,V,bias); RW(3,V,y); RW(4,vec4,res);
-layout(local_size_x=16,local_size_y=4) in;
-#define STEP (16/ROWS)
-shared vec4 left[128], right[128*STEP];
+layout(local_size_x=COLS,local_size_y=4) in;
+shared vec4 left[2*GROUP], right[2*GROUP*STEP];
 void stage(uint slot,uint h,uint ai,uint bj){
-    left[slot*64+lane]=vec4(a[ai+h]);
+    left[slot*GROUP+lane]=vec4(a[ai+h]);
     unroll_for(uint u=0;u<STEP;u++)
-        right[(slot*STEP+u)*64+lane]=vec4(b[bj+(h+u)*4*N]);
+        right[(slot*STEP+u)*GROUP+lane]=vec4(b[bj+(h+u)*4*N]);
 }
 void main(){
     uint x=gl_LocalInvocationID.x, r=gl_LocalInvocationID.y;
@@ -36,16 +41,16 @@ void main(){
             unroll_for(uint u=0;u<STEP;u++){
                 vec4 src[ROWS];
                 unroll_for(uint j=0;j<ROWS;j++)
-                    src[j]=left[slot*64+r*16+j*STEP+u];
+                    src[j]=left[slot*GROUP+r*COLS+j*STEP+u];
                 unroll_for(uint p=0;p<4;p++){
-                    vec4 w=right[(slot*STEP+u)*64+p*16+x];
+                    vec4 w=right[(slot*STEP+u)*GROUP+p*COLS+x];
                     unroll_for(uint j=0;j<ROWS;j++)
                         acc[j]=fma(vec4(src[j][p]),w,acc[j]);
                 }
             }
-            left[(1-slot)*64+lane]=vec4(lhs);
+            left[(1-slot)*GROUP+lane]=vec4(lhs);
             unroll_for(uint u=0;u<STEP;u++)
-                right[((1-slot)*STEP+u)*64+lane]=vec4(rhs[u]);
+                right[((1-slot)*STEP+u)*GROUP+lane]=vec4(rhs[u]);
         }
     }
     if(id.x>=N) return;

@@ -1,0 +1,9 @@
+device,precision,window_ms,prediction,initial_busy_ms,after_expiry_busy_ms,after_expiry_switches
+Intel,fp16,350,0,9.128,0.0,0
+Intel,fp16,350,1,14.4258,0.0,0
+Intel,fp16,garbage,0,0.0,0.0,0
+Intel,fp16,garbage,1,0.0,0.0,0
+Intel,fp32,350,0,0.0,0.0,0
+Intel,fp32,350,1,0.0,0.0,0
+Intel,fp16,0,0,0.0,0.0,0
+Intel,fp16,0,1,0.0,0.0,0

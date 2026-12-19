@@ -1,6 +1,7 @@
 """Alternate two local builds on a single Vulkan device without purging caches."""
 import argparse
 import json
+import os
 import subprocess
 from pathlib import Path
 from statistics import median
@@ -15,6 +16,8 @@ parser.add_argument('--input', default='scratch/5.wav')
 parser.add_argument('--pairs', type=int, default=3)
 parser.add_argument('--warmup', type=int, default=5)
 parser.add_argument('--iterations', type=int, default=30)
+parser.add_argument('--startup-cache', type=Path,
+                    help='new root for separate before/after pipeline caches, report launch times')
 parser.add_argument('--verify', action='store_true',
                     help='require stable tokens and matching recognition on the same GPU')
 quant = parser.add_mutually_exclusive_group()
@@ -25,6 +28,11 @@ if args.pairs < 1 or args.warmup < 0 or not 1 <= args.iterations <= 100000:
     parser.error('require pairs >= 1, warmup >= 0 and iterations in 1..100000')
 reference = None
 results = {'before': [], 'after': []}
+launches = {'before': [], 'after': []}
+if args.startup_cache:
+    args.startup_cache.mkdir(parents=True, exist_ok=False)
+    for label in results:
+        (args.startup_cache / label).mkdir()
 with args.output.open('x',encoding='utf-8') as stream:
     for pair in range(args.pairs):
         builds = [('before',args.before),('after',args.after)]
@@ -35,7 +43,11 @@ with args.output.open('x',encoding='utf-8') as stream:
             int8 = args.both_int8 or (args.intel_int8 and label == "after")
             if int8:
                 cmd.append("--intel-int8")
-            data = json.loads(subprocess.check_output(cmd))
+            env = None
+            if args.startup_cache:
+                cache = (args.startup_cache / label).resolve()
+                env = dict(os.environ, SVK_PIPELINE_CACHE_DIR=str(cache))
+            data = json.loads(subprocess.check_output(cmd, env=env))
             first = data["first"]
             if bool(first.get("int8_projections")) != int8:
                 raise RuntimeError(first)
@@ -55,6 +67,16 @@ with args.output.open('x',encoding='utf-8') as stream:
                 if changed:
                     raise RuntimeError(f'pair {pair} {label}: mismatch in {changed}')
             results[label].append({stage: data[stage] for stage in ('inference', 'total')})
+            if args.startup_cache:
+                launches[label].append(data['model_load_ms'] + first['total_ms'])
+
+if args.startup_cache:
+    a, b = launches['before'], launches['after']
+    print(f'load + first transcription, empty application cache {a[0]:.3f} -> {b[0]:.3f} ms')
+    if args.pairs > 1:
+        print(f'load + first transcription, subsequent launches '
+              f'{median(a[1:]):.3f} -> {median(b[1:]):.3f} ms '
+              f'({sum(y < x for x, y in zip(a[1:], b[1:]))}/{args.pairs - 1} faster)')
 
 for stage in ('inference', 'total'):
     for metric in ('p50_ms', 'p95_ms'):

@@ -2,6 +2,8 @@
 
 Run in the workspace root with the model and sample prepared. The Python benchmark dependencies are development-only.
 
+## Setup
+
 ```sh
 python -m pip install scipy soundfile psutil sherpa-onnx==2.0.4
 python tools/bench/fixtures.py
@@ -17,6 +19,20 @@ python tools/bench/report.py
 
 The suite calls a fresh CLI process per combination. Windows samples peak working set every 50 ms. Linux samples current RSS and keeps the maximum. The CLI reports allocator statistics where supported. WDDM counters are sampled in a separate run to avoid distorting timing. See [Vulkan](../../docs/performance/VULKAN.md).
 
+## Repeated Intel requests
+
+Build the `frames` example with `cargo build --release --locked --example frames` in each checkout. Save the earlier executable as `scratch/before.exe`. After preparing the fixtures, run these commands from the newer checkout.
+
+```powershell
+$env:RAYON_NUM_THREADS='4'
+python tools/bench/idle.py scratch/before.exe target/release/examples/frames.exe scratch/idle.csv
+python tools/bench/resident.py scratch/before.exe target/release/examples/frames.exe scratch/hot.jsonl --device Intel --input scratch/10.wav --exact --pairs 110 --warmup 0
+```
+
+`idle.py` runs six blocks of 20 measured requests per configuration on the 10-second WAV. It compares the baseline, the new default and the new build with `SVK_INTEL_KEEP_ALIVE_MS=350`. Each block uses a different order. Only one process stays open, and the first prediction establishes the expected uncollapsed frame IDs. Every measured request follows a 300 ms sleep. Override the defaults with `--input`, `--blocks`, `--samples`, `--gap-ms` and `--keep-alive-ms`. Confirm the selected device is an integrated Intel GPU supporting the FP16 subgroup path. Unset `SVK_PORTABLE` and `SVK_WIDE_ACCUM` before measuring.
+
+`resident.py` alternates two live processes and reports their paired measurements. Leave `SVK_INTEL_KEEP_ALIVE_MS` unset here. With `--gap-ms`, the `waits_ms` array records the actual sleeps before the timed predictions in the same before/after order as `pairs_ms`. Both scripts time model prediction separately from the sleep, file loading and feature extraction. They use nearest-rank P95 and P99 and refuse to overwrite an output file.
+
 ## Compare two NVIDIA builds
 
 Save both release executables under separate paths. Use a fresh output filename for each comparison.
@@ -26,6 +42,16 @@ python tools/bench/paired.py scratch/before.exe scratch/after.exe scratch/nv5.js
 ```
 
 Each pair runs both executables in alternating order. The summary shows the median of each build's per-process percentiles and the median percentage reduction across pairs. Positive reductions mean lower latency. The JSONL retains startup costs and the full CLI reports. With `--verify`, each process must use the same device and match the first baseline's audio duration, tokens, text, language, emotion and events. The script also rejects reported fallback and token changes during measured iterations.
+
+To compare loading plus first transcription, supply a new directory with
+`--startup-cache`. The script isolates the two application caches, prints
+the first pair separately and summarizes all subsequent launches. The
+driver's own cache may already contain compiled pipelines. The sum uses
+`model_load_ms + first.total_ms` for each process before taking medians.
+
+```sh
+python tools/bench/paired.py scratch/before.exe scratch/after.exe scratch/startup.jsonl --device NVIDIA --precision fp32 --input scratch/10.wav --pairs 13 --warmup 0 --iterations 4 --verify --startup-cache scratch/nv-cache
+```
 
 ## Sustained 5-second NVIDIA check
 
