@@ -1,6 +1,6 @@
 # CPU 与 Vulkan 实测
 
-最新 Vulkan FP16 实测见 [Intel 稀疏 FFN 与 NVIDIA 协作矩阵](performance/VULKAN-PROJECTIONS.md)，包含逐次交替测量、分项对照、模型加载和精度检查。此前的结果见[原生版本验收](performance/native/RESULTS.md)、[双设备基准](performance/VULKAN-AB.md)和[投影与注意力复测](performance/VULKAN-LAYOUT.md)。以下保留历史记录。
+最新结果见 [CPU 稀疏下投影、NVIDIA 权重布局与音频前端实测](performance/inference/README.md)，包含逐次交替测量、尾延迟复测、模型加载和逐帧对照。此前的结果见 [Intel 稀疏 FFN 与 NVIDIA 协作矩阵](performance/VULKAN-PROJECTIONS.md)、[原生版本验收](performance/native/RESULTS.md)、[双设备基准](performance/VULKAN-AB.md)和[投影与注意力复测](performance/VULKAN-LAYOUT.md)。以下保留历史记录。
 
 **下表为优化前基线。** 上一版见 [WGSL 初次优化](performance/OPTIMIZATION.md)，当时的默认实现见 [Intel 子组和常驻 CTC 基准](performance/ROUND3.md)。
 
