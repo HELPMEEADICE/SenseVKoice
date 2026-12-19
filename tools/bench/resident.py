@@ -48,6 +48,8 @@ def compare(args, wav):
         if len(a) != len(b) or collapse(a) != collapse(b):
             raise RuntimeError(f"CTC mismatch for {wav}")
         changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if args.exact and changed:
+            raise RuntimeError(f"Frame IDs differ for {wav} at indices {changed}")
         samples = []
         for i in range(args.warmup + args.pairs):
             pair = [old(), new()] if i % 2 == 0 else [new(), old()][::-1]
@@ -68,6 +70,8 @@ def main():
     parser.add_argument("after")
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", required=True)
+    parser.add_argument("--exact", action="store_true",
+                        help="also require identical frame IDs before CTC collapse")
     parser.add_argument("--model-dir", default="models/sensevoice-small")
     parser.add_argument("--input", nargs="+", required=True)
     parser.add_argument("--warmup", type=int, default=6)
