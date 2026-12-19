@@ -81,6 +81,7 @@ pub(super) struct Runtime {
     stage: Option<Buf>,
     // Only model loading may leave one batch executing on this fence.
     pending: bool,
+    idle: Option<(vk::CommandBuffer, Buf)>,
     weight_blocks: Vec<WeightBlock>,
     used: u64,
 }
@@ -183,6 +184,7 @@ impl Runtime {
             profile: false,
             stage: None,
             pending: false,
+            idle: None,
             weight_blocks: Vec::new(),
             used: 0,
         };
@@ -410,7 +412,7 @@ impl Runtime {
             if overlap && size <= span && self.used <= limit {
                 // The other slot has completed. Submit this slot and let
                 // the CPU read and validate more weights during transfer.
-                self.enqueue()?;
+                self.enqueue(self.cmd)?;
                 self.pending = true;
                 let next = slot ^ 1;
                 self.begin_slot(false, next, 0)?;
@@ -569,7 +571,37 @@ impl Runtime {
         Ok(())
     }
     pub fn submit(&self) -> Result<()> {
-        self.enqueue()?;
+        self.enqueue(self.cmd)?;
+        self.wait()
+    }
+    // Only allocated for opt-in Intel sessions. Neither the command nor
+    // its private destination aliases any tensor or recorded model plan.
+    pub fn enable_keep_alive(&mut self) -> Result<()> {
+        let buf = self.alloc(2 << 20, false)?;
+        // SAFETY: the runtime owns the pool and frees the command with it.
+        let cmd = unsafe {
+            self.gpu.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0]
+        };
+        self.idle = Some((cmd, buf));
+        Ok(())
+    }
+    pub fn keep_alive(&self) -> Result<()> {
+        let (cmd, buf) = self.idle.context("keep-alive not initialized")?;
+        let d = &self.gpu.device;
+        // SAFETY: the encoder lock and completed fence exclude concurrent
+        // use of the pool, fence and private buffer. A shape change can
+        // reset the entire pool, so record this one transfer afresh.
+        unsafe {
+            d.begin_command_buffer(cmd, &Default::default())?;
+            d.cmd_fill_buffer(cmd, buf.handle, 0, buf.size, 0);
+            d.end_command_buffer(cmd)?;
+        }
+        self.enqueue(cmd)?;
         self.wait()
     }
     fn wait_pending(&mut self) -> Result<()> {
@@ -579,7 +611,7 @@ impl Runtime {
         }
         Ok(())
     }
-    fn enqueue(&self) -> Result<()> {
+    fn enqueue(&self, cmd: vk::CommandBuffer) -> Result<()> {
         ensure!(!self.pending, "previous upload still pending");
         let d = &self.gpu.device;
         let guard = self
@@ -593,7 +625,7 @@ impl Runtime {
             d.reset_fences(&[self.fence])?;
             d.queue_submit(
                 self.gpu.queue,
-                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
+                &[vk::SubmitInfo::default().command_buffers(&[cmd])],
                 self.fence,
             )?;
             drop(guard);
@@ -873,6 +905,32 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Intel Vulkan compute"]
+    fn keep_alive_preserves_recordings_across_pool_resets() -> Result<()> {
+        let gpu = sensevkoice_backend::open(
+            &sensevkoice_core::Device::Named("Intel".into()),
+            Precision::Fp16,
+        )?;
+        let mut rt = Runtime::new(gpu)?;
+        rt.enable_keep_alive()?;
+        let src = rt.alloc(4, true)?;
+        let dst = rt.alloc(4, true)?;
+        for tag in [7, 19] {
+            rt.begin(false)?;
+            rt.copy(src, dst, 0, 4);
+            rt.finish()?;
+            for value in [tag, tag + 1] {
+                rt.write(src, 0, &[value; 4])?;
+                rt.keep_alive()?;
+                rt.submit()?;
+                rt.keep_alive()?;
+                assert_eq!(rt.read(dst, 4)?, [value; 4]);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn compiler_pool_is_bounded() {

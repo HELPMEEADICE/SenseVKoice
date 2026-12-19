@@ -4,6 +4,7 @@ use super::*;
 use half::{f16, slice::HalfFloatSliceExt};
 use runtime::{Buf, Runtime};
 use std::{collections::BTreeMap, sync::Mutex};
+mod idle;
 mod pipeline_cache;
 mod runtime;
 
@@ -58,7 +59,8 @@ struct State {
     active: usize,
 }
 pub(super) struct Encoder {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    keep_alive: Option<idle::KeepAlive>,
     layers: Vec<Block>,
     after: Pair,
     tp: Pair,
@@ -336,14 +338,23 @@ impl Encoder {
                 Self::read_weights(rt, checkpoint, h, int8)
             })?
         };
-        let resident = rt.count();
+        let integrated = gpu.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let window = (subgroup && integrated).then(idle::window).flatten();
+        if window.is_some() {
+            rt.enable_keep_alive()?;
+        }
+        let state = Arc::new(Mutex::new(State {
+            resident: rt.count(),
+            rt,
+            plans: Vec::new(),
+            active: 0,
+        }));
+        let keep_alive = window
+            .map(|duration| idle::KeepAlive::start(state.clone(), duration))
+            .transpose()?;
         Ok(Self {
-            state: Mutex::new(State {
-                rt,
-                resident,
-                plans: Vec::new(),
-                active: 0,
-            }),
+            state,
+            keep_alive,
             layers,
             after,
             tp,
@@ -870,6 +881,9 @@ impl Encoder {
                 ids.iter().all(|&id| id < VOCAB),
                 "invalid token or nonfinite logits"
             );
+            if let Some(worker) = &self.keep_alive {
+                worker.arm();
+            }
             Ok(Output::Ids(ids))
         }
     }
