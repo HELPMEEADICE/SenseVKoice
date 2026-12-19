@@ -49,18 +49,26 @@ rounding even with FP32 accumulators.
   uses FP32. INT8 projection weights use per-column scales and 64-channel
   panels except at the padded CTC width. Activation scales are per frame.
 * The Intel FP32 FFN passes channel-major groups of four scalars to
-  contraction. Unquantized Intel FP16 FFNs with subgroup FP16 transpose
-  each 8×4 expansion tile in registers and zero-pad its last rows. Two
-  vector loads then supply eight frames for each active channel. Intel FP32
+  contraction. Unquantized Intel FP16 expansion with subgroup FP16 reuses
+  each pair of weights over sixteen frames via two sets of eight
+  broadcasts. It writes one or two eight-frame tiles with zero-padded
+  tails. Each 16-bit mask holds two activity bits. Two masks occupy the
+  same space as a four-channel FP32 activity word. Two vector loads
+  supply eight frames for each active channel. Intel FP32
   normalization and attention also write channel-major inputs for the
   512-wide projections. The first QKV, CTC and mixed-precision layer 49
-  FFN retain their row-major inputs. Expansion records four activity
-  bits per vector over each tile of eight frames, reusing
+  FFN retain their row-major inputs. Expansion records activity over
+  each tile of eight frames, reusing
   the attention context after FSMN. Contraction traverses active channels
   in order. Zero weights are allowed and the loader rejects nonfinite
   weights. Keep the separate FP16 store before residual addition.
   Through 192 frames Intel softmax uses one of six register counts,
   rounded up to the next multiple of four scores per lane.
+* Intel compact FP16 projections transpose Q and K within each complete
+  eight-frame tile. Each head occupies a contiguous range of 256 vectors.
+  Incomplete tiles, V, quantized outputs and the wide fallback keep their
+  original layout. The QK dispatch receives the layout in the third
+  push constant, so AV and FSMN can keep reading V as before.
 * NVIDIA FP32 QKV and expansion use 128 columns for 512-wide inputs
   above 32 frames with at least 36 KiB of shared memory. The tile has
   16 rows through 112 frames and 32 rows for longer utterances. Keep

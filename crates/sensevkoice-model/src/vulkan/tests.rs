@@ -514,12 +514,38 @@ fn interleaved_projections_match_row_major() -> Result<()> {
         let lhs = rt.read(expected, size as usize)?;
         let rhs = rt.read(actual, size as usize)?;
         for (i, x) in lhs.as_chunks::<8>().0.iter().enumerate() {
-            let j = if n == 2048 {
+            let row = i / (n / 4);
+            let col = i % (n / 4);
+            let j = if n == 1536 && col < 256 && (row | 7) < t {
+                ((row & !7) + col / 32) * 384 + col % 32 * 8 + row % 8
+            } else if n == 2048 {
                 i % (n / 4) * t + i / (n / 4)
             } else {
                 i
             };
             assert_eq!(x, &rhs[j * 8..j * 8 + 8], "{k}x{n} vector {i}");
+        }
+        if n == 1536 {
+            let bytes = 4 * t * t * 4;
+            let row_scores = rt.alloc(bytes as u64, true)?;
+            let packed_scores = rt.alloc(bytes as u64, true)?;
+            rt.begin(false)?;
+            for (input, output, flag) in [(expected, row_scores, 0), (actual, packed_scores, 1)] {
+                rt.dispatch(
+                    "qk",
+                    spv!("intel_qk16"),
+                    [0; 3],
+                    [t as u32, 0, flag],
+                    [t.div_ceil(16) as u32, t.div_ceil(8) as u32, 4],
+                    &[input, output],
+                )?;
+            }
+            rt.finish()?;
+            rt.submit()?;
+            ensure!(
+                rt.read(row_scores, bytes)? == rt.read(packed_scores, bytes)?,
+                "packed attention mismatch"
+            );
         }
     }
     Ok(())

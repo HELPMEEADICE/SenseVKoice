@@ -150,6 +150,13 @@ void main(){
         y[col*t+base+j]=value;
 #elif defined(DIRECT) && !defined(PAIRED)
         uint dst=mode==1 ? col*t+base+j : (base+j)*N+col;
+#ifdef HALF
+        // The first 256 vectors hold eight 32-vector heads of Q and
+        // K. In each full tile let adjacent frames occupy adjacent
+        // vectors. Keep V and the final incomplete tile row-major.
+        if(N==384 && col<256 && (base|7u)<t)
+            dst=(base+(col>>5))*384+(col&31u)*8+j;
+#endif
         y[dst]=V(mode==1?max(v,vec4(0)):v);
 #else
         y[(base+j)*N+col]=V(mode==1?max(v,vec4(0)):v);

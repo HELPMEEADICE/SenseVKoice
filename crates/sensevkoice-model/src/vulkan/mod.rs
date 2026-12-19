@@ -478,7 +478,7 @@ impl Encoder {
                         spv!("qk", h)
                     },
                     [0; 3],
-                    params,
+                    [t, 0, u32::from(interleave && b.qkv.scale.is_none())],
                     [
                         t.div_ceil(if short { 8 } else { 16 }),
                         t.div_ceil(if short || intel_sg { 8 } else { 16 }),
