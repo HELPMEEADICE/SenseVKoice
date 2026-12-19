@@ -54,6 +54,7 @@ pub(super) struct Runtime {
     reuse: Option<usize>,
     fence: vk::Fence,
     cache: vk::PipelineCache,
+    store: Option<pipeline_cache::Store>,
     descriptors: vk::DescriptorPool,
     sets: [Vec<vk::DescriptorSet>; PLAN_COUNT],
     recent: [usize; PLAN_COUNT],
@@ -104,6 +105,11 @@ fn memory_type(
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        if !self.pipelines.is_empty()
+            && let Some(store) = &self.store
+        {
+            store.save(&self.gpu, self.cache);
+        }
         let d = &self.gpu.device;
         // SAFETY: all submissions are synchronous. On partial initialization
         // null destruction handles are permitted. Arc keeps the device alive.
@@ -125,6 +131,9 @@ impl Drop for Runtime {
 
 impl Runtime {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+        Self::with_cache(gpu, None)
+    }
+    pub fn with_cache(gpu: Arc<Gpu>, store: Option<pipeline_cache::Store>) -> Result<Self> {
         let l = gpu.properties.limits;
         ensure!(
             l.max_per_stage_descriptor_storage_buffers >= BINDINGS
@@ -139,6 +148,7 @@ impl Runtime {
             reuse: None,
             fence: Default::default(),
             cache: Default::default(),
+            store,
             descriptors: Default::default(),
             sets: std::array::from_fn(|_| Vec::new()),
             recent: std::array::from_fn(|i| i),
@@ -182,7 +192,10 @@ impl Runtime {
             )?;
             r.cmd = r.commands[0];
             r.fence = d.create_fence(&Default::default(), None)?;
-            r.cache = d.create_pipeline_cache(&Default::default(), None)?;
+            r.cache = match r.store.as_mut().and_then(|s| s.restore(&r.gpu)) {
+                Some(cache) => cache,
+                None => d.create_pipeline_cache(&Default::default(), None)?,
+            };
             r.set_layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,

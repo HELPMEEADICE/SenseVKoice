@@ -4,6 +4,7 @@ use super::*;
 use half::{f16, slice::HalfFloatSliceExt};
 use runtime::{Buf, Runtime};
 use std::{collections::BTreeMap, sync::Mutex};
+mod pipeline_cache;
 mod runtime;
 
 macro_rules! spv {
@@ -207,7 +208,7 @@ impl Encoder {
             !int8 || (subgroup && gpu.supports_intel_int8()),
             "INT8 requires Intel FP16 subgroups and Vulkan integer dot products"
         );
-        let mut rt = Runtime::new(gpu)?;
+        let mut rt = Runtime::with_cache(gpu.clone(), pipeline_cache::Store::for_gpu(&gpu))?;
         rt.start_upload()?;
         let r = &mut Parameters {
             reader: r,
