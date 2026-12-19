@@ -28,8 +28,11 @@ def worker(exe, args, wav):
             def predict():
                 # Both workers must leave the GPU idle before each request.
                 # The delay is outside the timed model call.
+                wait_ms = 0.0
                 if args.gap_ms:
+                    start = time.perf_counter()
                     time.sleep(args.gap_ms / 1000)
+                    wait_ms = (time.perf_counter() - start) * 1000
                 proc.stdin.write(b"\n")
                 proc.stdin.flush()
                 reply = proc.stdout.readline()
@@ -38,7 +41,7 @@ def worker(exe, args, wav):
                 ms = float(reply)
                 if not isfinite(ms) or ms <= 0:
                     raise ValueError(reply)
-                return ms
+                return ms, wait_ms
 
             yield ids, predict
         finally:
@@ -59,23 +62,28 @@ def compare(args, wav):
         changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
         if args.exact and changed:
             raise RuntimeError(f"Frame IDs differ for {wav} at indices {changed}")
-        warmup, samples = [], []
+        warmup, samples, waits = [], [], []
         for i in range(args.warmup + args.pairs):
             pair = [left(), right()] if i % 2 == 0 else [right(), left()][::-1]
             if args.reverse:
                 pair.reverse()
-            (warmup if i < args.warmup else samples).append(pair)
+            times, delays = zip(*pair)
+            (warmup if i < args.warmup else samples).append(times)
+            if args.gap_ms and i >= args.warmup:
+                waits.append(delays)
     before, after = zip(*samples)
     reduction = median(100 * (1 - y / x) for x, y in samples)
     p95 = ceil(0.95 * len(samples)) - 1
+    p99 = ceil(0.99 * len(samples)) - 1
     print(f"{wav} {median(before):.3f} -> {median(after):.3f} ms, "
           f"P95 {sorted(before)[p95]:.3f} -> {sorted(after)[p95]:.3f} ms, "
+          f"P99 {sorted(before)[p99]:.3f} -> {sorted(after)[p99]:.3f} ms, "
           f"median paired reduction {reduction:+.2f}%, "
           f"faster in {sum(y < x for x, y in samples)}/{len(samples)} pairs", flush=True)
     return dict(device=args.device, precision="fp32" if args.fp32 or args.device.lower() == "cpu" else "fp16",
                 input=wav, frames=len(a), changed_frames=changed,
                 tokens=collapse(a), warmup=args.warmup, warmup_ms=warmup,
-                reverse=args.reverse, gap_ms=args.gap_ms, pairs_ms=samples)
+                reverse=args.reverse, gap_ms=args.gap_ms, waits_ms=waits, pairs_ms=samples)
 
 
 def main():
