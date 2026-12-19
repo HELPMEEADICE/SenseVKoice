@@ -364,6 +364,9 @@ impl Encoder {
         // Only unquantized Intel FP16 projections read channel-major activations.
         let interleave = self.subgroup && rt.gpu.subgroup_f16;
         let intel_sg = rt.gpu.supports_intel_subgroups();
+        // These reductions keep the original tree for 512-wide rows.
+        // Leave the first 560-wide input and mixed precision overrides alone.
+        let intel_norm = self.subgroup || (intel_sg && !h);
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
@@ -385,9 +388,9 @@ impl Encoder {
             let src = if i == 0 { input } else { dst };
             rt.dispatch(
                 "norm1",
-                if self.subgroup && i > 0 {
+                if intel_norm && i > 0 {
                     spv!("intel_norm", h)
-                } else if warp && h && i > 0 {
+                } else if warp && i > 0 {
                     spv!("nv_norm", h)
                 } else {
                     spv!("norm", h)
@@ -497,9 +500,9 @@ impl Encoder {
             }
             rt.dispatch(
                 "norm2",
-                if self.subgroup {
+                if intel_norm {
                     spv!("intel_norm", b.up.h)
-                } else if warp && b.up.h {
+                } else if warp && (!h || b.up.h) {
                     spv!("nv_norm", b.up.h)
                 } else {
                     spv!("norm", b.up.h)
