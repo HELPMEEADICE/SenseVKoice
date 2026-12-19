@@ -14,5 +14,11 @@ void main(){
         float p=s[base+i];
         unroll_for(int j=0;j<8;j++) acc[j]=fma(v,vec4(subgroupBroadcast(p,j)),acc[j]);
     }
-    unroll_for(int j=0;j<8;j++) if(row+j<t) y[(row+j)*128+id.x]=V(acc[j]);
+    unroll_for(int j=0;j<8;j++) if(row+j<t){
+#ifdef HALF
+        y[(row+j)*128+id.x]=V(acc[j]);
+#else
+        y[id.x*t+row+j]=acc[j];
+#endif
+    }
 }

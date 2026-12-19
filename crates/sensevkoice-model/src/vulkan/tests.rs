@@ -589,10 +589,22 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
             };
             input[offset as usize] = 1.;
         }
+        let mut packed = vec![0.; input.len()];
+        for (i, values) in input.as_chunks::<4>().0.iter().enumerate() {
+            let offset = (i % 128 * t as usize + i / 128) * 4;
+            packed[offset..offset + 4].copy_from_slice(values);
+        }
         let input = encode(input);
         let bytes = input.len() as u64;
         let x = rt.alloc(bytes, true)?;
         rt.write(x, 0, &input)?;
+        let sparse_input = if half {
+            x
+        } else {
+            let buf = rt.alloc(bytes, true)?;
+            rt.write(buf, 0, &encode(packed))?;
+            buf
+        };
         let wide = rt.alloc(4 * bytes, true)?;
         let sparse_wide = rt.alloc(4 * bytes, true)?;
         let expected = rt.alloc(bytes, true)?;
@@ -628,7 +640,7 @@ fn check_sparse_ffn(precision: Precision) -> Result<()> {
             [128, 512, 1],
             params,
             up_grid,
-            &[x, up, up_bias, sparse_wide, masks],
+            &[sparse_input, up, up_bias, sparse_wide, masks],
         )?;
         rt.dispatch(
             "sparse_down",

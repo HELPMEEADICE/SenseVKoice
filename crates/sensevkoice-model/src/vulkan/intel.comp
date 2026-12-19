@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #include "common.glsl"
-#ifdef DIRECT
+#if defined(DIRECT) && defined(HALF)
 #extension GL_EXT_shader_subgroup_extended_types_float16 : require
 #endif
 #undef id
@@ -92,10 +92,15 @@ void main(){
             uvec2 bits=(u%2==0)?pair.xy:pair.zw;
             V src=V(unpackHalf2x16(bits.x),unpackHalf2x16(bits.y));
 #elif defined(DIRECT)
+#ifdef HALF
             // K and N count vec4s. Norm and FFN expansion store each
             // channel across time. The first 560-wide input stays row-major.
             bool interleaved=(K==128 && N>=384) || K==512;
             V src=a[interleaved ? (h+u)*t+pos/K : pos+h+u];
+#else
+            // FP32 norm and attention write contiguous time tiles.
+            V src=a[(h+u)*t+pos/K];
+#endif
 #else
             V src=a[pos+h+u];
 #endif
@@ -116,8 +121,11 @@ void main(){
                 V w=b[(4*(h+u)+p)*N+col];
                 unroll_for(int j=0;j<ROWS;j++){
                     V x=vals[j];
+#ifdef HALF
                     if(mode==1 && u%2==1) other[j]=fma(V(x[p]),w,other[j]);
-                    else acc[j]=fma(V(x[p]),w,acc[j]);
+                    else
+#endif
+                    acc[j]=fma(V(x[p]),w,acc[j]);
                 }
             }
 #endif
@@ -148,9 +156,6 @@ void main(){
 #endif
     }
 #ifdef SPARSE_UP
-#ifdef WIDE
-    uvec2 tile=g.xy;
-#endif
     masks[tile.y*N+col]=nz.x|(nz.y<<1)|(nz.z<<2)|(nz.w<<3);
 #endif
 }

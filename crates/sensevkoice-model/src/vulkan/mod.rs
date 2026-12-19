@@ -361,12 +361,12 @@ impl Encoder {
             subgroup: self.subgroup,
             quant,
         };
-        // Only unquantized Intel FP16 projections read channel-major activations.
-        let interleave = self.subgroup && rt.gpu.subgroup_f16;
         let intel_sg = rt.gpu.supports_intel_subgroups();
+        let intel_fp32 = intel_sg && !h;
+        let interleave = self.subgroup && rt.gpu.subgroup_f16;
         // These reductions keep the original tree for 512-wide rows.
         // Leave the first 560-wide input and mixed precision overrides alone.
-        let intel_norm = self.subgroup || (intel_sg && !h);
+        let intel_norm = self.subgroup || intel_fp32;
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
@@ -399,7 +399,7 @@ impl Encoder {
                 [
                     t,
                     b.qkv.k / 4,
-                    u32::from(interleave && i > 0 && b.qkv.scale.is_none()),
+                    u32::from((interleave || intel_fp32) && i > 0 && b.qkv.scale.is_none()),
                 ],
                 grid,
                 &[src, b.first[0], b.first[1], normed],
@@ -498,6 +498,7 @@ impl Encoder {
                     &[qkv, b.taps, context, dst],
                 )?;
             }
+            let sparse_ffn = intel_fp32 || (interleave && b.up.h && b.up.scale.is_none());
             rt.dispatch(
                 "norm2",
                 if intel_norm {
@@ -508,15 +509,11 @@ impl Encoder {
                     spv!("norm", b.up.h)
                 },
                 [0; 3],
-                [
-                    t,
-                    128,
-                    u32::from(interleave && b.up.h && b.up.scale.is_none()),
-                ],
+                [t, 128, u32::from(sparse_ffn)],
                 grid,
                 &[dst, b.second[0], b.second[1], normed],
             )?;
-            if (interleave && b.up.h && b.up.scale.is_none()) || (intel_sg && !h) {
+            if sparse_ffn {
                 // Both projections share the same precision and quantization.
                 // FSMN has consumed context. Reuse it for 512 mask words per
                 // eight frames (2048 * ceil(t/8) bytes fits even at t = 1).
@@ -836,7 +833,11 @@ impl Linear {
         } else if sg {
             rt.dispatch(
                 label,
-                if narrow_sg && rt.gpu.subgroup_f16 {
+                if !p.h && p.k == 512 && matches!(p.n, 512 | 1536) {
+                    // FP32 attention output and all but the first QKV have
+                    // channel-major inputs. The CTC input remains row-major.
+                    spv!("compact32")
+                } else if narrow_sg && rt.gpu.subgroup_f16 {
                     // QKV and both FFN stages use the compact channel-major
                     // kernel. Only attention output can use paired row loads.
                     if t <= 96 || p.n != 512 || p.k != 512 {
