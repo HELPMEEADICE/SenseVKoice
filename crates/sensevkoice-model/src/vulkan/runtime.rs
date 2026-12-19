@@ -1,6 +1,6 @@
 //! Private single-queue executor. Each Runtime belongs to one Encoder mutex.
-//! Buffers in the prefix survive plan replacement. Tail buffers belong only
-//! to the current recording. A successful submission always waits its fence.
+//! Buffers in the prefix survive plan replacement. Tail buffers are shared
+//! across recordings. A successful submission always waits its fence.
 use super::*;
 use ash::vk::{
     self, AccessFlags as Access, BufferUsageFlags as Usage, MemoryPropertyFlags as Mem,
@@ -55,7 +55,8 @@ pub(super) struct Runtime {
     fence: vk::Fence,
     cache: vk::PipelineCache,
     descriptors: vk::DescriptorPool,
-    spare_sets: Vec<vk::DescriptorSet>,
+    sets: [Vec<vk::DescriptorSet>; PLAN_COUNT],
+    recent: [usize; PLAN_COUNT],
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     query: vk::QueryPool,
@@ -139,7 +140,8 @@ impl Runtime {
             fence: Default::default(),
             cache: Default::default(),
             descriptors: Default::default(),
-            spare_sets: Vec::new(),
+            sets: std::array::from_fn(|_| Vec::new()),
+            recent: std::array::from_fn(|i| i),
             layout: Default::default(),
             set_layout: Default::default(),
             query: Default::default(),
@@ -167,7 +169,9 @@ impl Runtime {
         // survive the immediate calls and every returned handle is owned by r.
         unsafe {
             r.pool = d.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(r.gpu.family),
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(r.gpu.family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
             r.commands = d.allocate_command_buffers(
@@ -405,6 +409,11 @@ impl Runtime {
     }
     pub fn select(&mut self, slot: usize) {
         self.cmd = self.commands[slot];
+        let index = self.recent.iter().position(|&s| s == slot).unwrap();
+        self.recent[..=index].rotate_right(1);
+    }
+    pub fn least_recent(&self) -> usize {
+        self.recent[PLAN_COUNT - 1]
     }
     pub fn begin(&mut self, profile: bool) -> Result<()> {
         self.begin_slot(profile, 0, 0)
@@ -413,16 +422,18 @@ impl Runtime {
     // keep the exact logical range, including for smaller attention matrices.
     pub fn begin_slot(&mut self, profile: bool, slot: usize, resident: usize) -> Result<()> {
         self.select(slot);
-        self.reuse = (slot != 0).then_some(resident);
+        // Slot zero can also be evicted. The owner of the scratch buffers
+        // is the arena, which is truncated only on full invalidation.
+        self.reuse = (resident != 0 && self.count() > resident).then_some(resident);
         let d = &self.gpu.device;
         self.labels.clear();
         self.profile = profile;
-        // SAFETY: no outstanding work from previous plan. The pool owns
-        // this primary command buffer, and the query count covers all sets.
+        // SAFETY: no outstanding work. RESET_COMMAND_BUFFER permits beginning
+        // a completed recording again, leaving the other slots executable.
         unsafe {
-            if slot == 0 {
+            if self.reuse.is_none() {
                 d.reset_command_pool(self.pool, Default::default())?;
-                self.spare_sets.clear();
+                self.sets.iter_mut().for_each(Vec::clear);
                 d.reset_descriptor_pool(self.descriptors, Default::default())?;
             }
             d.begin_command_buffer(self.cmd, &Default::default())?;
@@ -614,19 +625,20 @@ impl Runtime {
         );
         let mut infos = [vk::DescriptorBufferInfo::default(); BINDINGS as usize];
         let mut writes = [vk::WriteDescriptorSet::default(); BINDINGS as usize];
-        // SAFETY: each recording consumes at most SETS descriptors. The batch
-        // divides SETS and unused sets survive until the pool is reset.
+        // SAFETY: only rewrite sets of the slot being recorded. Its previous
+        // commands have completed and been reset. Batches divide SETS exactly.
         unsafe {
             const BATCH: usize = 64;
             const { assert!((SETS as usize).is_multiple_of(BATCH)) };
-            if self.spare_sets.is_empty() {
-                self.spare_sets = d.allocate_descriptor_sets(
+            let sets = &mut self.sets[self.recent[0]];
+            if sets.len() == self.labels.len() {
+                sets.extend(d.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(self.descriptors)
                         .set_layouts(&[self.set_layout; BATCH]),
-                )?;
+                )?);
             }
-            let set = self.spare_sets.pop().context("empty descriptor batch")?;
+            let set = sets[self.labels.len()];
             for (i, (info, b)) in infos.iter_mut().zip(buffers).enumerate() {
                 *info = vk::DescriptorBufferInfo::default()
                     .buffer(b.handle)

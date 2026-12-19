@@ -548,13 +548,16 @@ impl Encoder {
             *active = slot;
             rt.select(slot);
         } else {
-            if plans.len() == runtime::PLAN_COUNT {
-                plans.clear();
-            }
             if plans.is_empty() {
                 rt.truncate(*resident);
             }
-            *active = plans.len();
+            // Streaming utterances share partial lengths but have different
+            // endings. Keep the hot partials when a new ending fills the cache.
+            *active = if plans.len() == runtime::PLAN_COUNT {
+                rt.least_recent()
+            } else {
+                plans.len()
+            };
             let mut p =
                 match self.record(rt, t, trace.is_some(), logits, false, (*active, *resident)) {
                     Ok(p) => p,
@@ -566,7 +569,14 @@ impl Encoder {
             if !cache {
                 p.t = 0;
             }
-            plans.push(p);
+            if *active == plans.len() {
+                plans.push(p);
+            } else {
+                // Slot zero records the actual shared allocation size even
+                // when replaced by a shorter utterance.
+                p.capacity = plans[0].capacity;
+                plans[*active] = p;
+            }
         }
         let p = &plans[*active];
         rt.write(p.input, 0, bytemuck::cast_slice(input))?;

@@ -255,7 +255,7 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
     // Exceed the recording cache on ordinary validation samples, then
     // revisit the full shape to check eviction and deterministic replay.
     let limit = runtime::PLAN_COUNT.min(x.frames - 1);
-    for delta in [0, 1, 2, 3, 1, 0].into_iter().chain(4..=limit).chain([0]) {
+    for delta in [0, 1, 2, 3, 1].into_iter().chain(4..=limit).chain([0]) {
         let frames = x.frames - delta;
         let shortened = Features {
             frames,
@@ -266,6 +266,20 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
             assert_eq!(prediction, first);
         }
         assert_eq!(prediction.len(), frames + 4);
+    }
+    if limit == runtime::PLAN_COUNT {
+        // Revisiting length -1 kept it hot. The two misses replaced slot
+        // zero and then length -2, without discarding the shared arena.
+        let Engine::Vulkan(encoder) = &model.engine else {
+            unreachable!()
+        };
+        let state = encoder.state.lock().unwrap();
+        let t = x.frames as u32 + 4;
+        assert_eq!(state.plans.len(), runtime::PLAN_COUNT);
+        assert_eq!(state.plans[0].t, t - limit as u32);
+        assert!(state.plans[0].capacity >= t);
+        assert!(state.plans.iter().any(|p| p.t == t - 1));
+        assert!(!state.plans.iter().any(|p| p.t == t - 2));
     }
     if timestamps {
         for _ in 0..2 {

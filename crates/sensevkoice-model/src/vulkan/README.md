@@ -80,6 +80,9 @@ rounding even with FP32 accumulators.
   between dependent dispatches. No cross-queue handoff is involved.
 * Up to 16 frame lengths share the largest normal recording's allocations.
   A minimum capacity of 176 frames covers all partials in a 10 s stream.
+  A miss at capacity re-records the least recently used command buffer
+  and rewrites only its descriptor sets after the preceding fence.
+  Growing the arena invalidates all recordings, as do diagnostics.
   Every recording must allocate the same buffers in the same order. Each
   descriptor uses the logical size of its own recording. Changing this order
   requires revisiting `Runtime::alloc` and the cache invalidation tests.
