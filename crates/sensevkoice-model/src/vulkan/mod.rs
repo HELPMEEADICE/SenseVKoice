@@ -880,13 +880,37 @@ impl Linear {
                 [p.n / cols, t.div_ceil(16), 1],
                 &[x, p.w, p.b, y, residual.unwrap_or(x)],
             )?;
+        } else if rt.gpu.nvidia_tiles()
+            && rt.gpu.precision == Precision::Fp32
+            && p.k == 512
+            && matches!(p.n, 1536 | 2048)
+            && t > 32
+            && rt.gpu.properties.limits.max_compute_shared_memory_size >= 36 * 1024
+        {
+            // A full warp spans 128 columns, with no duplicated reads of
+            // the input row. Double the tile height once there are enough
+            // rows to keep the GPU busy while reusing each weight twice.
+            let (shader, rows) = if t <= 112 {
+                (spv!("nv_fp32_128x16"), 16)
+            } else {
+                (spv!("nv_fp32_128x32"), 32)
+            };
+            rt.dispatch(
+                label,
+                shader,
+                spec,
+                params,
+                [p.n / 128, t.div_ceil(rows), 1],
+                &[x, p.w, p.b, y, residual.unwrap_or(x)],
+            )?;
         } else {
             // At 81..=104 frames the wide projections have only 6-7 row
             // groups. Eight-row tiles improve occupancy here, but repeat
             // weight loads on longer sequences. Keep 16 rows for the CTC.
-            let short_fp16 = p.h && (t <= 32 || (81..=104).contains(&t));
+            let short = (t <= 32 && (p.h || rt.gpu.precision == Precision::Fp32))
+                || (p.h && (81..=104).contains(&t));
             let narrow = rt.gpu.nvidia_tiles()
-                && (p.n == 512 || (short_fp16 && p.n <= 2048))
+                && (p.n == 512 || (short && p.n <= 2048))
                 && p.k.is_multiple_of(32)
                 && rt.gpu.properties.limits.max_compute_shared_memory_size >= 18432;
             rt.dispatch(

@@ -59,6 +59,10 @@ rounding even with FP32 accumulators.
   weights. Keep the separate FP16 store before residual addition.
   Through 192 frames Intel softmax uses one of six register counts,
   rounded up to the next multiple of four scores per lane.
+* NVIDIA FP32 QKV and expansion use 128 columns for 512-wide inputs
+  above 32 frames with at least 36 KiB of shared memory. The tile has
+  16 rows through 112 frames and 32 rows for longer utterances. Keep
+  the original 64-column kernel for the first 560-wide projection.
 * NVIDIA FP32 contraction uses a 256-thread prefix scan on devices with
   32-lane subgroups and sufficient workgroup capacity. Each pair of
   frames reuses QKV storage for a count and an ordered list of nonzero

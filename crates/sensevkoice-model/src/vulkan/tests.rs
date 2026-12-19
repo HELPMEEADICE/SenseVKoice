@@ -51,6 +51,13 @@ fn partial_projection_tiles() -> Result<()> {
             (512, 25056),
         ] {
             vulkan_gemm(gpu.clone(), 17, k, n, 2)?;
+            if gpu.nvidia_tiles() && gpu.precision == Precision::Fp32 && matches!(n, 1536 | 2048) {
+                // Check both FP32 tile boundaries and the 560-wide first
+                // projection, which needs the original K tail handling.
+                for t in [32, 33, 112, 113, 171] {
+                    vulkan_gemm(gpu.clone(), t, k, n, 1)?;
+                }
+            }
             if gpu.precision == Precision::Fp16 && k == 512 && matches!(n, 512 | 1536 | 2048) {
                 // NVIDIA switches tile height at 81/105. Intel attention
                 // output switches from compact to paired loads at 97.
