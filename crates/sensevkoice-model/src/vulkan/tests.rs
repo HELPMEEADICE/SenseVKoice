@@ -943,3 +943,63 @@ fn nvidia_sparse_down_matches_dense() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Intel FP16 subgroups"]
+fn intel_norm_residual_matches_separate_dispatches() -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
+    ensure!(intel(&gpu) && gpu.subgroup_f16, "Intel FP16 required");
+    let mut rt = Runtime::new(gpu)?;
+    let t = 171;
+    let len = t as usize * 512;
+    let mut buffer = |data: &[u8]| {
+        let b = rt.alloc(data.len() as u64, true)?;
+        rt.write(b, 0, data)?;
+        Ok::<_, anyhow::Error>(b)
+    };
+    let sample = |i: usize| (i.wrapping_mul(7919) % 499) as f32 / 173. - 1.;
+    let x: Vec<_> = (0..len).map(sample).collect();
+    let add: Vec<_> = (0..len)
+        .map(|i| f16::from_f32(sample(i + 127)).to_bits())
+        .collect();
+    let w = buffer(bytemuck::cast_slice(&x[..512]))?;
+    let bias = buffer(bytemuck::cast_slice(&x[256..768]))?;
+    let residual = buffer(bytemuck::cast_slice(&add))?;
+    let a = buffer(bytemuck::cast_slice(&x))?;
+    let b = buffer(bytemuck::cast_slice(&x))?;
+    let reference = rt.alloc(residual.size, true)?;
+    let fused = rt.alloc(residual.size, true)?;
+    // Exercise both the interleaved layout and the row-major INT8 input.
+    for flags in [1, 0] {
+        let grid = [t, 1, 1];
+        let params = [t, 128, flags];
+        rt.begin(false)?;
+        rt.dispatch("add", spv!("add16"), [0; 3], params, grid, &[residual, a])?;
+        rt.dispatch(
+            "norm",
+            spv!("intel_norm16"),
+            [0; 3],
+            params,
+            grid,
+            &[a, w, bias, reference],
+        )?;
+        rt.dispatch(
+            "fused",
+            spv!("intel_norm_residual16"),
+            [0; 3],
+            params,
+            grid,
+            &[b, w, bias, fused, residual],
+        )?;
+        rt.finish()?;
+        rt.submit()?;
+        for (left, right) in [(a, b), (reference, fused)] {
+            let bytes = left.size as usize;
+            ensure!(
+                rt.read(left, bytes)? == rt.read(right, bytes)?,
+                "flags {flags}"
+            );
+        }
+    }
+    Ok(())
+}

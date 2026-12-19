@@ -503,6 +503,7 @@ impl Encoder {
                 (spv!("warp32"), attention_bucket),
             )?;
         }
+        let mut pending_residual = false;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
             if i == 50 {
@@ -521,9 +522,12 @@ impl Encoder {
             }
             let dst = if i < 50 { x } else { tp };
             let src = if i == 0 { input } else { dst };
+            let bindings = [src, b.first[0], b.first[1], normed, att];
             rt.dispatch(
                 "norm1",
-                if intel_norm && i > 0 {
+                if pending_residual {
+                    spv!("intel_norm_residual16")
+                } else if intel_norm && i > 0 {
                     spv!("intel_norm", h)
                 } else if warp && i > 0 {
                     spv!("nv_norm", h)
@@ -537,8 +541,12 @@ impl Encoder {
                     u32::from((interleave || intel_fp32) && i > 0 && b.qkv.scale.is_none()),
                 ],
                 grid,
-                &[src, b.first[0], b.first[1], normed],
+                &bindings[..if pending_residual { 5 } else { 4 }],
             )?;
+            if pending_residual {
+                capture(rt, format!("layer{}", i - 1), src, false)?;
+                pending_residual = false;
+            }
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
             let short = warp && h && t <= 192;
             let medium = short && t > 128;
@@ -681,14 +689,21 @@ impl Encoder {
                     [8, tiles, 1],
                     &[wide, b.down.w, b.down.b, att, context],
                 )?;
-                rt.dispatch(
-                    "residual",
-                    spv!("add", h),
-                    [0; 3],
-                    params,
-                    grid,
-                    &[att, dst],
-                )?;
+                // Let the next layer's norm read the rounded FP16 FFN
+                // output from att and update the FP32 residual in place.
+                // The stage boundaries have separate normalization passes.
+                if h && i != 49 && i + 1 < self.layers.len() {
+                    pending_residual = true;
+                } else {
+                    rt.dispatch(
+                        "residual",
+                        spv!("add", h),
+                        [0; 3],
+                        params,
+                        grid,
+                        &[att, dst],
+                    )?;
+                }
             } else {
                 linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
                 if warp
@@ -720,7 +735,9 @@ impl Encoder {
                     linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;
                 }
             }
-            capture(rt, format!("layer{i}"), dst, false)?;
+            if !pending_residual {
+                capture(rt, format!("layer{i}"), dst, false)?;
+            }
         }
         rt.dispatch(
             "tp_norm",

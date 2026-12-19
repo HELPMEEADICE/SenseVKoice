@@ -86,7 +86,11 @@ rounding even with FP32 accumulators.
   each tile of eight frames, reusing
   the attention context after FSMN. Contraction traverses active channels
   in order. Zero weights are allowed and the loader rejects nonfinite
-  weights. Keep the separate FP16 store before residual addition.
+  weights. The sparse FP16 path keeps the rounded contraction output
+  in the attention buffer. Where the next layer reads the same residual,
+  its first normalization kernel adds this output in FP32 and writes the
+  updated residual in place. The default 70-layer model saves 68 dispatches.
+  The last layer of each encoder stage keeps a separate addition.
   Through 192 frames Intel softmax uses one of six register counts,
   rounded up to the next multiple of four scores per lane.
 * Intel compact FP16 projections transpose Q and K within each complete
@@ -159,10 +163,10 @@ cargo test --release -p sensevkoice-model vulkan:: -- --ignored --nocapture --te
 ```
 
 The full command assumes both vendors are available. The Intel signed
-projection, interleaving, sparse FFN and local softmax tests select Intel
-by name. The optimized attention and cooperative projection tests select
-NVIDIA by name. Filter out unavailable hardware tests with `--skip`.
-Only the general tests follow `SVK_TEST_GPU`.
+projection, interleaving, sparse FFN, fused normalization and local softmax
+tests select Intel by name. The optimized attention and cooperative
+projection tests select NVIDIA by name. Filter out unavailable hardware
+tests with `--skip`. Only the general tests follow `SVK_TEST_GPU`.
 
 Inspect the layer output even when Rust assertions pass. The hardware tests
 cover partial projection tiles, padding, nonfinite scores, FSMN boundaries,

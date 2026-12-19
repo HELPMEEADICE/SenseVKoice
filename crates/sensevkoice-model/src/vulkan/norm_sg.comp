@@ -2,7 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
-RO(0,vec4,x); RO(1,vec4,w); RO(2,vec4,b); RW(3,V,y);
+#ifdef RESIDUAL
+RW(0,vec4,x); RO(4,V,residual);
+#else
+RO(0,vec4,x);
+#endif
+RO(1,vec4,w); RO(2,vec4,b); RW(3,V,y);
 // Preserve the checkpoint's 512-column reduction order. Intel folds
 // offsets 64, 32, 16, 8 locally. NVIDIA folds 64 and 32 before shuffling.
 #define COUNT (128/LANES)
@@ -30,6 +35,12 @@ void main(){
     vec4 partial[COUNT/4];
     unroll_for(uint i=0;i<COUNT;i++){
         src[i]=x[base+LANES*i];
+#ifdef RESIDUAL
+        // The sparse FFN output has already rounded to half in its buffer.
+        // Each lane exclusively owns these FP32 channels across the update.
+        src[i]+=vec4(residual[base+LANES*i]);
+        x[base+LANES*i]=src[i];
+#endif
         partial[i/4][i%4]=dot(src[i],vec4(1));
     }
     float mean=reduce(partial)/512.;

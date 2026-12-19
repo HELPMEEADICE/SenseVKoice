@@ -45,6 +45,7 @@ for rows in (4, 8):
 compile_shader("dot_single", "intel", "HALF", "DOT", "ROWS=8", "SINGLE")
 compile_shader("softmax", "softmax")
 compile_shader("soft_local", "soft_local")
+compile_shader("intel_norm_residual16", "norm_sg", "HALF", "LANES=8", "RESIDUAL")
 for suffix, defs in [("32", []), ("16", ["HALF"])]:
     compile_shader("intel_norm" + suffix, "norm_sg", *defs, "LANES=8")
     compile_shader("nv_norm" + suffix, "norm_sg", *defs, "LANES=32")
