@@ -11,14 +11,14 @@ import time
 
 
 @contextmanager
-def worker(exe, args, wav):
+def worker(exe, args, wav, *, env=None):
     # Start the second process only after the first has finished loading and
     # executed the graph once. Only one worker receives a request at a time.
     cmd = [exe, args.model_dir, args.device]
     if args.fp32:
         cmd.append("--fp32")
     cmd.extend(["--replay", wav])
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
         try:
             line = proc.stdout.readline().decode("utf-8").rstrip()
             if not line.startswith(wav + " "):
@@ -26,8 +26,8 @@ def worker(exe, args, wav):
             ids = json.loads(line[len(wav) + 1:])
 
             def predict():
-                # Both workers must leave the GPU idle before each request.
-                # The delay is outside the timed model call.
+                # The delay is outside the timed model call. Use idle.py
+                # for policies that perform work during the request gap.
                 wait_ms = 0.0
                 if args.gap_ms:
                     start = time.perf_counter()
