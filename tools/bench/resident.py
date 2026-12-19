@@ -13,7 +13,10 @@ import subprocess
 def worker(exe, args, wav):
     # Start the second process only after the first has finished loading and
     # executed the graph once. Only one worker receives a request at a time.
-    cmd = [exe, args.model_dir, args.device, "--replay", wav]
+    cmd = [exe, args.model_dir, args.device]
+    if args.fp32:
+        cmd.append("--fp32")
+    cmd.extend(["--replay", wav])
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             line = proc.stdout.readline().decode("utf-8").rstrip()
@@ -60,7 +63,8 @@ def compare(args, wav):
     print(f"{wav} {median(before):.3f} -> {median(after):.3f} ms, "
           f"median paired reduction {reduction:+.2f}%, "
           f"faster in {sum(y < x for x, y in samples)}/{len(samples)} pairs", flush=True)
-    return dict(device=args.device, input=wav, frames=len(a), changed_frames=changed,
+    return dict(device=args.device, precision="fp32" if args.fp32 or args.device.lower() == "cpu" else "fp16",
+                input=wav, frames=len(a), changed_frames=changed,
                 tokens=collapse(a), warmup=args.warmup, pairs_ms=samples)
 
 
@@ -70,6 +74,7 @@ def main():
     parser.add_argument("after")
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", required=True)
+    parser.add_argument("--fp32", action="store_true", help="use FP32 on the selected GPU")
     parser.add_argument("--exact", action="store_true",
                         help="also require identical frame IDs before CTC collapse")
     parser.add_argument("--model-dir", default="models/sensevoice-small")
