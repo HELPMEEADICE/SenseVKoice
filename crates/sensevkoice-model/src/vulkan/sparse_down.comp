@@ -2,11 +2,16 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_ballot : require
+#ifdef HALF
 #extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#define SCALAR float16_t
+#else
+#define SCALAR float
+#endif
 // 2048 -> 512 FFN, eight frames per tile. All lanes read the same mask,
 // so each broadcast has all eight source lanes active. Visiting set bits
 // from low to high retains the dense kernel's order for nonzero channels.
-RO(0,float16_t,a); RO(1,V,b); RO(2,V,bias); RW(3,V,y); RO(4,uvec4,masks);
+RO(0,SCALAR,a); RO(1,V,b); RO(2,V,bias); RW(3,V,y); RO(4,uvec4,masks);
 layout(local_size_x=16) in;
 void main(){
     uvec2 tile=g.xy;
@@ -24,7 +29,7 @@ void main(){
         while(mask!=0){
             uint k=h*16+uint(findLSB(mask));
             mask&=mask-1;
-            float16_t x=a[((k>>2)*t+row)*4+(k&3u)];
+            SCALAR x=a[((k>>2)*t+row)*4+(k&3u)];
             V w=b[k*128+col];
             unroll_for(int j=0;j<8;j++){
                 acc[j]=fma(V(subgroupBroadcast(x,j)),w,acc[j]);

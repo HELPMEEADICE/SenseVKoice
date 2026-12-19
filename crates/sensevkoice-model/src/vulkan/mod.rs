@@ -363,6 +363,7 @@ impl Encoder {
         };
         // Only unquantized Intel FP16 projections read channel-major activations.
         let interleave = self.subgroup && rt.gpu.subgroup_f16;
+        let intel_sg = rt.gpu.supports_intel_subgroups();
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
         rt.clear(x);
         for (i, b) in self.layers.iter().enumerate() {
@@ -401,7 +402,6 @@ impl Encoder {
                 &[src, b.first[0], b.first[1], normed],
             )?;
             linear.run(rt, "qkv", normed, &b.qkv, qkv, None)?;
-            let intel_attention = rt.gpu.supports_intel_subgroups();
             let short = warp && h && t <= 192;
             let medium = short && t > 128;
             if short && t <= 32 {
@@ -416,7 +416,7 @@ impl Encoder {
             } else {
                 rt.dispatch(
                     "qk",
-                    if intel_attention {
+                    if intel_sg {
                         spv!("intel_qk", h)
                     } else if short {
                         spv!("nv_short")
@@ -427,12 +427,12 @@ impl Encoder {
                     params,
                     [
                         t.div_ceil(if short { 8 } else { 16 }),
-                        t.div_ceil(if short || intel_attention { 8 } else { 16 }),
+                        t.div_ceil(if short || intel_sg { 8 } else { 16 }),
                         4,
                     ],
                     &[qkv, scores],
                 )?;
-                if intel_attention {
+                if intel_sg {
                     // Bucket by 32 keys to limit pipeline variants. Above 192
                     // frames keep the streaming version to bound register use.
                     let (shader, spec) = if t <= 192 {
@@ -513,14 +513,18 @@ impl Encoder {
                 grid,
                 &[dst, b.second[0], b.second[1], normed],
             )?;
-            if interleave && b.up.h && b.up.scale.is_none() {
+            if (interleave && b.up.h && b.up.scale.is_none()) || (intel_sg && !h) {
                 // Both projections share the same precision and quantization.
                 // FSMN has consumed context. Reuse it for 512 mask words per
                 // eight frames (2048 * ceil(t/8) bytes fits even at t = 1).
                 let tiles = t.div_ceil(8);
                 rt.dispatch(
                     "ffn_up_relu",
-                    spv!("sparse_up"),
+                    if h {
+                        spv!("sparse_up")
+                    } else {
+                        spv!("sparse_up32")
+                    },
                     [128, 512, 1],
                     params,
                     [32, tiles, 1],
@@ -528,13 +532,24 @@ impl Encoder {
                 )?;
                 rt.dispatch(
                     "ffn_down",
-                    spv!("sparse_down"),
+                    if h {
+                        spv!("sparse_down")
+                    } else {
+                        spv!("sparse_down32")
+                    },
                     [0; 3],
                     params,
                     [8, tiles, 1],
                     &[wide, b.down.w, b.down.b, att, context],
                 )?;
-                rt.dispatch("residual", spv!("add16"), [0; 3], params, grid, &[att, dst])?;
+                rt.dispatch(
+                    "residual",
+                    spv!("add", h),
+                    [0; 3],
+                    params,
+                    grid,
+                    &[att, dst],
+                )?;
             } else {
                 linear.run(rt, "ffn_up_relu", normed, &b.up, wide, None)?;
                 linear.run(rt, "ffn_down", wide, &b.down, att, Some(dst))?;

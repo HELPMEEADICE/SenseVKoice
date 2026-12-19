@@ -148,6 +148,9 @@ void main(){
 #endif
     }
 #ifdef SPARSE_UP
+#ifdef WIDE
+    uvec2 tile=g.xy;
+#endif
     masks[tile.y*N+col]=nz.x|(nz.y<<1)|(nz.z<<2)|(nz.w<<3);
 #endif
 }

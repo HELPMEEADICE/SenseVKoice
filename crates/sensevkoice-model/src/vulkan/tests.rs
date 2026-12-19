@@ -521,15 +521,48 @@ fn interleaved_projections_match_row_major() -> Result<()> {
 #[test]
 #[ignore = "requires Intel FP16 subgroups"]
 fn sparse_ffn_matches_compact() -> Result<()> {
-    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), Precision::Fp16)?;
-    ensure!(intel(&gpu) && gpu.subgroup_f16, "Intel FP16 required");
+    check_sparse_ffn(Precision::Fp16)
+}
+
+#[test]
+#[ignore = "requires Intel FP32 subgroups"]
+fn sparse_ffn_matches_wide() -> Result<()> {
+    check_sparse_ffn(Precision::Fp32)
+}
+
+fn check_sparse_ffn(precision: Precision) -> Result<()> {
+    let gpu = sensevkoice_backend::open(&Device::Named("Intel".into()), precision)?;
+    let half = precision == Precision::Fp16;
+    ensure!(
+        gpu.precision == precision && gpu.supports_intel_subgroups(),
+        "Intel subgroups required"
+    );
+    ensure!(
+        !half || (intel(&gpu) && gpu.subgroup_f16),
+        "Intel FP16 required"
+    );
+    let dense = if half {
+        spv!("compact")
+    } else {
+        spv!("wide32")
+    };
+    let encode = |values: Vec<f32>| {
+        if half {
+            let bits: Vec<u16> = values
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect();
+            bytemuck::cast_slice(&bits).to_vec()
+        } else {
+            bytemuck::cast_slice(&values).to_vec()
+        }
+    };
     let mut rt = Runtime::new(gpu)?;
     rt.start_upload()?;
     let mut upload = |len: usize, pattern: fn(usize) -> i32| {
-        let bits: Vec<_> = (0..len)
-            .map(|i| f16::from_f32(pattern(i) as f32 / 256.).to_bits())
-            .collect();
-        rt.upload(bytemuck::cast_slice(&bits))
+        rt.upload(&encode(
+            (0..len).map(|i| pattern(i) as f32 / 256.).collect(),
+        ))
     };
     // Alternate empty 16-channel blocks with different active bits per frame.
     let up = upload(512 * 2048, |i| {
@@ -545,27 +578,33 @@ fn sparse_ffn_matches_compact() -> Result<()> {
     let down_bias = upload(512, |i| (i % 11) as i32 - 5)?;
     rt.end_upload()?;
     for t in [1u32, 17, 39] {
-        // One-hot inputs in channel-major order. Only the last frame sets bit 2047.
-        let mut input = vec![0u16; t as usize * 512];
+        // One-hot inputs in the layout produced by norm2. Only the last frame sets bit 2047.
+        let mut input = vec![0.; t as usize * 512];
         for frame in 0..t {
             let k = t - 1 - frame;
-            input[((k / 4 * t + frame) * 4 + k % 4) as usize] = f16::ONE.to_bits();
+            let offset = if half {
+                (k / 4 * t + frame) * 4 + k % 4
+            } else {
+                frame * 512 + k
+            };
+            input[offset as usize] = 1.;
         }
-        let bytes = u64::from(t) * 1024;
+        let input = encode(input);
+        let bytes = input.len() as u64;
         let x = rt.alloc(bytes, true)?;
-        rt.write(x, 0, bytemuck::cast_slice(&input))?;
+        rt.write(x, 0, &input)?;
         let wide = rt.alloc(4 * bytes, true)?;
         let sparse_wide = rt.alloc(4 * bytes, true)?;
         let expected = rt.alloc(bytes, true)?;
         let actual = rt.alloc(bytes, true)?;
-        let masks = rt.alloc(2 * bytes, false)?;
+        let masks = rt.alloc(2048 * u64::from(t), false)?;
         let params = [t, 0, 0];
         let up_grid = [32, t.div_ceil(8), 1];
         let down_grid = [8, t.div_ceil(8), 1];
         rt.begin(false)?;
         rt.dispatch(
             "up",
-            spv!("compact"),
+            dense,
             [128, 512, 1],
             params,
             up_grid,
@@ -573,7 +612,7 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         )?;
         rt.dispatch(
             "down",
-            spv!("compact"),
+            dense,
             [512, 128, 0],
             params,
             down_grid,
@@ -581,7 +620,11 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         )?;
         rt.dispatch(
             "sparse_up",
-            spv!("sparse_up"),
+            if half {
+                spv!("sparse_up")
+            } else {
+                spv!("sparse_up32")
+            },
             [128, 512, 1],
             params,
             up_grid,
@@ -589,7 +632,11 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         )?;
         rt.dispatch(
             "sparse_down",
-            spv!("sparse_down"),
+            if half {
+                spv!("sparse_down")
+            } else {
+                spv!("sparse_down32")
+            },
             [0; 3],
             params,
             down_grid,
@@ -600,6 +647,14 @@ fn sparse_ffn_matches_compact() -> Result<()> {
         for (stage, a, b) in [("up", wide, sparse_wide), ("down", expected, actual)] {
             let lhs = rt.read(a, a.size as usize)?;
             let rhs = rt.read(b, b.size as usize)?;
+            if !half && stage == "up" {
+                // wide32 stores rows. The sparse expansion stores channels.
+                let vectors = rhs.as_chunks::<16>().0;
+                for (i, v) in lhs.as_chunks::<16>().0.iter().enumerate() {
+                    assert_eq!(v, &vectors[(i % 512) * t as usize + i / 512]);
+                }
+                continue;
+            }
             let diff = lhs.iter().zip(&rhs).position(|(a, b)| a != b);
             ensure!(diff.is_none(), "{stage} T={t} mismatch at byte {diff:?}");
         }
