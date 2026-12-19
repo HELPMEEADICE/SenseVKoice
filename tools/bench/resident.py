@@ -7,6 +7,7 @@ from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
 import subprocess
+import time
 
 
 @contextmanager
@@ -25,6 +26,10 @@ def worker(exe, args, wav):
             ids = json.loads(line[len(wav) + 1:])
 
             def predict():
+                # Both workers must leave the GPU idle before each request.
+                # The delay is outside the timed model call.
+                if args.gap_ms:
+                    time.sleep(args.gap_ms / 1000)
                 proc.stdin.write(b"\n")
                 proc.stdin.flush()
                 reply = proc.stdout.readline()
@@ -70,7 +75,7 @@ def compare(args, wav):
     return dict(device=args.device, precision="fp32" if args.fp32 or args.device.lower() == "cpu" else "fp16",
                 input=wav, frames=len(a), changed_frames=changed,
                 tokens=collapse(a), warmup=args.warmup, warmup_ms=warmup,
-                reverse=args.reverse, pairs_ms=samples)
+                reverse=args.reverse, gap_ms=args.gap_ms, pairs_ms=samples)
 
 
 def main():
@@ -88,9 +93,11 @@ def main():
     parser.add_argument("--input", nargs="+", required=True)
     parser.add_argument("--warmup", type=int, default=6)
     parser.add_argument("--pairs", type=int, default=50)
+    parser.add_argument("--gap-ms", type=int, default=0,
+                        help="idle before every timed or warmup call, outside prediction")
     args = parser.parse_args()
-    if args.warmup < 0 or args.pairs < 1:
-        parser.error("require warmup >= 0 and pairs >= 1")
+    if args.warmup < 0 or args.pairs < 1 or args.gap_ms < 0:
+        parser.error("require warmup >= 0, pairs >= 1 and gap-ms >= 0")
     with args.output.open("x", encoding="utf-8") as stream:
         for wav in args.input:
             print(json.dumps(compare(args, wav)), file=stream, flush=True)
