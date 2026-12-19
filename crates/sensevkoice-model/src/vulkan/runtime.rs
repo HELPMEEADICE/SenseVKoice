@@ -140,6 +140,12 @@ impl Drop for Runtime {
     }
 }
 
+// Leave CPU time for checkpoint reads, upload and the driver itself.
+const MAX_COMPILERS: usize = 6;
+fn compiler_count(logical_cpus: usize) -> usize {
+    (logical_cpus / 2).clamp(2, MAX_COMPILERS)
+}
+
 impl Runtime {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
         Self::with_cache(gpu, None)
@@ -585,6 +591,7 @@ impl Runtime {
     pub(super) unsafe fn with_precompile<T>(
         &mut self,
         jobs: &[Job],
+        variants: &[Job],
         upload: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         if jobs.is_empty() || self.store.as_ref().is_some_and(|s| s.restored()) {
@@ -592,16 +599,37 @@ impl Runtime {
         }
         let gpu = self.gpu.clone();
         let (cache, layout) = (self.cache, self.layout);
-        let mut batches: [Vec<_>; 2] = Default::default();
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let workers = if variants.is_empty() {
+            jobs.len().min(2)
+        } else {
+            compiler_count(std::thread::available_parallelism().map_or(1, usize::from))
+        };
+        let next = AtomicUsize::new(0);
+        let uploading = AtomicBool::new(workers >= 4);
+        // Compilation times differ substantially. Hand the next job to
+        // whichever worker is free rather than partitioning by index.
+        let claim = || {
+            let i = next.fetch_add(1, Relaxed);
+            if i < jobs.len() {
+                jobs.get(i)
+            } else if uploading.load(Relaxed) {
+                variants.get(i - jobs.len())
+            } else {
+                None
+            }
+        };
+        let mut batches: [Vec<_>; MAX_COMPILERS] = Default::default();
         let result = std::thread::scope(|scope| {
-            for (index, batch) in batches.iter_mut().enumerate() {
+            for batch in &mut batches[..workers] {
                 let gpu = &gpu;
+                let claim = &claim;
                 // Thread creation and compilation are best effort. Any
                 // missing key is retried by the normal dispatch path.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    for &((name, code), spec) in jobs.iter().skip(index).step_by(2) {
+                    while let Some(&((name, code), spec)) = claim() {
                         let key = (name, spec);
-                        // SAFETY: both workers join before returning, even
+                        // SAFETY: all workers join before returning, even
                         // on error. The cache uses Vulkan's default internal
                         // synchronization, also during FP16 weight packing.
                         if let Ok(p) = unsafe { Self::compile(gpu, cache, layout, key, code) } {
@@ -610,7 +638,9 @@ impl Runtime {
                     }
                 });
             }
-            upload(self)
+            let result = upload(self);
+            uploading.store(false, Relaxed);
+            result
         });
         self.pipelines.extend(batches.into_iter().flatten());
         result
@@ -618,18 +648,23 @@ impl Runtime {
     /// Compile the two wide projections on workers while this thread
     /// creates attention. No worker is needed on a repeated shape.
     pub(super) fn prepare_shape(&mut self, projections: [Job; 2], attention: Job) -> Result<()> {
-        if self.store.as_ref().is_some_and(|s| s.restored())
-            || projections
-                .iter()
-                .all(|&((name, _), spec)| self.pipelines.contains_key(&(name, spec)))
-        {
+        if self.store.as_ref().is_some_and(|s| s.restored()) {
+            return Ok(());
+        }
+        // Upload may have finished between claims for this pair. Preserve
+        // handles already referenced by recorded command buffers.
+        let missing: Vec<_> = projections
+            .into_iter()
+            .filter(|&((name, _), spec)| !self.pipelines.contains_key(&(name, spec)))
+            .collect();
+        if missing.is_empty() {
             return Ok(());
         }
         let ((name, code), spec) = attention;
         // SAFETY: pipeline() adds a handle to the map and leaves the
-        // device, cache and layout intact until both workers have joined.
+        // device, cache and layout intact until all workers have joined.
         unsafe {
-            self.with_precompile(&projections, |rt| rt.pipeline((name, spec), code))?;
+            self.with_precompile(&missing, &[], |rt| rt.pipeline((name, spec), code))?;
         }
         Ok(())
     }
@@ -789,6 +824,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compiler_pool_is_bounded() {
+        assert_eq!(compiler_count(1), 2);
+        assert_eq!(compiler_count(4), 2);
+        assert_eq!(compiler_count(8), 4);
+        assert_eq!(compiler_count(32), MAX_COMPILERS);
+    }
+
+    #[test]
     #[ignore = "requires NVIDIA Vulkan compute"]
     fn precompile_upload_failure_and_retry() -> Result<()> {
         let gpu = sensevkoice_backend::open(
@@ -806,11 +849,17 @@ mod tests {
         ];
         // SAFETY: the failing callback leaves all Vulkan resources intact.
         let result: Result<()> =
-            unsafe { rt.with_precompile(&jobs, |_| anyhow::bail!("upload failed")) };
+            unsafe { rt.with_precompile(&jobs, &[], |_| anyhow::bail!("upload failed")) };
         assert_eq!(result.unwrap_err().to_string(), "upload failed");
         assert!(!rt.pipelines.contains_key(&key));
         let p = rt.pipeline(key, top)?;
         assert_eq!(p, rt.pipeline(key, top)?);
+        // Simulate an upload that completed after only one projection.
+        let first = ((key.0, top), key.1);
+        let second = (("missing", top), key.1);
+        rt.prepare_shape([first, second], jobs[0])?;
+        assert_eq!(p, rt.pipeline(key, top)?);
+        assert!(rt.pipelines.contains_key(&("missing", key.1)));
         Ok(())
     }
     #[test]

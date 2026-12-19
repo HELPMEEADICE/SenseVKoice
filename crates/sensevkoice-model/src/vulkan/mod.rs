@@ -229,10 +229,11 @@ fn intel(g: &Gpu) -> bool {
         && g.supports_intel_subgroups()
         && std::env::var_os("SVK_WIDE_ACCUM").is_none()
 }
-// The first upload overlaps compilation of projections shared across
-// normal utterances. Length-specific attention, wide FP32 tiles and the
-// short FP16 panel path stay lazy. The runtime skips this on a cache hit.
-fn nvidia_pipelines(gpu: &Gpu) -> Vec<runtime::Job> {
+// Workers first compile shared projections. If the checkpoint is still
+// uploading they can take shape-specific jobs, including the attention
+// buckets spanning the default 30-second segment. Dispatch still selects
+// the exact same shader and constants for the actual frame count.
+fn nvidia_pipelines(gpu: &Gpu) -> (Vec<runtime::Job>, Vec<runtime::Job>) {
     let limits = gpu.properties.limits;
     if !gpu.nvidia_tiles()
         || gpu.subgroup != 32
@@ -240,11 +241,22 @@ fn nvidia_pipelines(gpu: &Gpu) -> Vec<runtime::Job> {
         || limits.max_compute_work_group_invocations < 256
         || limits.max_compute_work_group_size[0] < 256
     {
-        return Vec::new();
+        return Default::default();
     }
     let z = [0; 3];
+    let buckets = [128, 256, 512];
+    let mut variants = Vec::new();
     if gpu.precision == Precision::Fp32 {
-        return vec![
+        if limits.max_compute_shared_memory_size >= 36 * 1024 {
+            for shader in [spv!("nv_fp32_128x32"), spv!("nv_fp32_128x16")] {
+                variants.extend([(shader, [128, 384, 0]), (shader, [128, 512, 1])]);
+            }
+        }
+        variants.extend(buckets.map(|n| (spv!("warp32"), [n, 0, 0])));
+        // Eight-row tiles require K divisible by 32. The 560-wide first
+        // layer always uses gemm32, including for short utterances.
+        variants.extend([[128, 384, 0], [128, 512, 1]].map(|s| (spv!("nv32"), s)));
+        let jobs = vec![
             (spv!("gemm32"), [140, 384, 0]),
             (spv!("nv32"), [128, 128, 0]),
             (spv!("gemm32"), [128, 6264, 0]),
@@ -256,6 +268,7 @@ fn nvidia_pipelines(gpu: &Gpu) -> Vec<runtime::Job> {
             (spv!("nv_norm32"), z),
             (spv!("top32"), z),
         ];
+        return (jobs, variants);
     }
     let mut jobs = vec![
         // The FFN in layer 49 stays FP32 even with cooperative matrices.
@@ -267,17 +280,27 @@ fn nvidia_pipelines(gpu: &Gpu) -> Vec<runtime::Job> {
         (spv!("nv_norm16"), z),
         (spv!("top16"), z),
     ];
+    variants.extend([
+        (spv!("nv_medium"), z),
+        (spv!("nv_short"), z),
+        (spv!("qk16"), z),
+    ]);
+    variants.extend(buckets.map(|n| (spv!("warp16"), [n, 0, 0])));
+    variants.push((spv!("nv_tiny"), z));
     if gpu.nvidia_coop() {
-        jobs.extend([
+        let projections = [
             (spv!("nv_coop32"), [140, 384, 0]),
             (spv!("nv_coop16"), [128, 128, 0]),
             (spv!("nv_coop32"), [128, 384, 0]),
             (spv!("nv_coop32"), [128, 512, 1]),
             (spv!("nv_coop16"), [512, 128, 2]),
             (spv!("nv_coop32"), [128, 6264, 0]),
-        ]);
+        ];
+        // Under 16 frames the panel shader uses the same specializations.
+        variants.extend(projections.map(|(_, spec)| (spv!("nv_panel"), spec)));
+        jobs.extend(projections);
     }
-    jobs
+    (jobs, variants)
 }
 // A full warp spans 128 columns. Double the tile height once there are
 // enough rows to keep the GPU busy while reusing each weight twice.
@@ -305,11 +328,14 @@ impl Encoder {
             "INT8 requires Intel FP16 subgroups and Vulkan integer dot products"
         );
         let mut rt = Runtime::with_cache(gpu.clone(), pipeline_cache::Store::for_gpu(&gpu))?;
-        let jobs = nvidia_pipelines(&gpu);
+        let (jobs, variants) = nvidia_pipelines(&gpu);
         // SAFETY: read_weights only uploads into this runtime and never
         // destroys or replaces its pipeline layout, device or cache.
-        let (layers, after, tp, ctc) =
-            unsafe { rt.with_precompile(&jobs, |rt| Self::read_weights(rt, checkpoint, h, int8))? };
+        let (layers, after, tp, ctc) = unsafe {
+            rt.with_precompile(&jobs, &variants, |rt| {
+                Self::read_weights(rt, checkpoint, h, int8)
+            })?
+        };
         let resident = rt.count();
         Ok(Self {
             state: Mutex::new(State {
@@ -469,8 +495,7 @@ impl Encoder {
         // Leave the first 560-wide input and mixed precision overrides alone.
         let intel_norm = self.subgroup || intel_fp32;
         let warp = rt.gpu.nvidia_tiles() && rt.gpu.subgroup == 32;
-        // Only now is the real utterance length known. Compile this tile
-        // height and attention bucket, without guessing a default length.
+        // Compile any missing wide projections alongside attention.
         let attention_bucket = [t.next_power_of_two().max(128), 0, 0];
         if warp && let Some((shader, _)) = nvidia_wide(&rt.gpu, t) {
             rt.prepare_shape(
