@@ -1,0 +1,3 @@
+{"input": "scratch/10.wav", "device": "Intel", "precision": "fp16", "identical_frames": 171, "identical_tensors": 213, "sorted_tensor_bytes_sha256": "da1c3c93334e633723e1c69d33f8127bfd3571098b307270532aa0e10d550560"}
+{"input": "scratch/zh.wav", "device": "Intel", "precision": "fp16", "identical_frames": 98, "identical_tensors": 213, "sorted_tensor_bytes_sha256": "49ddd2056b600b2be335e0478c816c47c082306e626525248c542f7eeb99503a"}
+{"input": "scratch/5.wav", "device": "Intel", "precision": "fp16", "identical_frames": 87, "identical_tensors": 213, "sorted_tensor_bytes_sha256": "19b2541bd980d3f5036dc0cb7d7daa09d109a8b76ef9746faeec3e49e85ceb64"}

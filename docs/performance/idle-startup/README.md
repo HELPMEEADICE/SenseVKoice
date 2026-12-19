@@ -58,3 +58,31 @@
 | Intel FP16，5 秒 | 40 | 58.563 → 58.738 | 90.685 → 84.616 |
 | NVIDIA FP32，10 秒 | 60 | 21.561 → 21.507 | 22.488 → 22.626 |
 | NVIDIA FP16，10 秒 | 60 | 14.414 → 14.372 | 15.291 → 15.283 |
+
+另用未开启活动窗口的 [Intel FP16 CLI](cli-fp16.jsonl) 直接转写 10 秒文件，每个进程预热 3 次再测 25 次。取 3 对进程内分位数的中位数，端到端 P50 为 98.747 → 98.715，P95 为 107.741 → 101.148。该项包含 WAV 读取、预处理和解码，样本较少。
+
+## 精度与回归
+
+[28 段音频](ids.csv)覆盖中、英、日、韩、粤语和 5–587 帧。Intel 和 NVIDIA 均按 FP32、FP16 与基线同设备同精度比较，4 组各 2,696 个未折叠帧 ID，共 10,784 个完全相同。中文原音、5 秒及 10 秒输入导出的[共 2,556 个张量](trace.jsonl)逐字节相同，包含各层输出和 CTC logits。结论限于本机、当前权重和测试集，未用精度降级换取性能。
+
+Intel FP16 开启 350 毫秒窗口后[另查 639 个张量](active.jsonl)，仍与原版逐字节一致。[窗口到期验证](expiry.csv)在每次预测后采样前 480 毫秒以及随后的 340 毫秒。开启组两次在后一个区间都没有新增 GPU 忙时或上下文切换。FP16 使用无效值或设为 0 以及 FP32 设置 350 时，两个区间均为零。
+
+全工作区 Release 测试含硬件用例通过 63 项，切换 Intel 设备索引后再通过 16 项 Vulkan 用例。Khronos 验证层和同步验证没有报告错误，格式和严格 Clippy 检查通过。四组流式事件与基线逐条一致。另检查了仅有 FP32 权重时的半精度加载、宽累加、混合 INT8、禁用协作矩阵、可移植内核以及缓存损坏、不可用和主动关闭。
+
+## 复测
+
+分别在独立目录检出基线和新版，执行 `cargo build --release --locked` 及 `cargo build --release --locked --example frames`。将旧版两个可执行文件复制为 `scratch/before.exe` 和 `scratch/frames-before.exe`。在新版仓库根目录准备同一套模型和输入后执行以下命令。输出文件和缓存目录使用新路径，计时阶段关闭验证层。
+
+~~~powershell
+python tools/bench/fixtures.py
+$env:RAYON_NUM_THREADS='4'
+$env:SVK_INTEL_KEEP_ALIVE_MS='0'
+$old='scratch/frames-before.exe'
+$new='target/release/examples/frames.exe'
+python tools/bench/idle.py $old $new scratch/gaps.csv --blocks 6 --samples 20 --gap-ms 300 --keep-alive-ms 350
+python tools/bench/resident.py $old $new scratch/hot.jsonl --device Intel --input scratch/10.wav --exact --pairs 110 --warmup 0
+python tools/bench/paired.py scratch/before.exe target/release/sensevkoice.exe scratch/nv32.jsonl --device NVIDIA --precision fp32 --input scratch/10.wav --verify --pairs 13 --warmup 0 --iterations 4 --startup-cache scratch/nv32-cache
+python tools/bench/trace_exact.py $old $new --device Intel --input scratch/10.wav models/sensevoice-small/zh.wav scratch/5.wav
+~~~
+
+`idle.py` 可跨平台复测相同的进程顺序、实际等待时长和模型耗时，不读取本次 Windows 探针附加的设备计数器。NVIDIA FP16 测试将 `--precision` 改为 `fp16` 并更换输出及缓存路径。模拟重新编译按[生成器编号实验方法](../startup/README.md#复测)使用独立的临时构建，每种精度 8 对，每次分配新的编号和空目录。张量复测可切换为 NVIDIA，或添加 `--fp32`。
