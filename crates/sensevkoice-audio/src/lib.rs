@@ -1,9 +1,11 @@
 //! Offline SenseVoice Small audio frontend.
 use anyhow::{Context, Result, ensure};
-use std::{f64::consts::PI, ops::Range, path::Path};
+use std::{ops::Range, path::Path};
 
 mod features;
+mod resample;
 pub use features::{Frontend, padded};
+pub use resample::resample;
 
 pub const RATE: usize = 16000;
 
@@ -71,61 +73,6 @@ fn validate(pcm: &[f32]) -> Result<()> {
         "empty or invalid PCM"
     );
     Ok(())
-}
-
-/// Mono PCM to 16 kHz, Blackman-windowed sinc with cached fractional phases.
-/// Center-aligned with zero extension, so there is no filter delay.
-pub fn resample(samples: &[f32], rate: u32) -> Result<Vec<f32>> {
-    validate(samples)?;
-    ensure!(
-        (1000..=384000).contains(&rate),
-        "unsupported sample rate {rate}"
-    );
-    let rate = rate as usize;
-    if rate == RATE {
-        return Ok(samples.to_vec());
-    }
-    let n = samples
-        .len()
-        .checked_mul(RATE)
-        .context("PCM length overflow")?
-        .div_ceil(rate);
-    let scale = (RATE as f64 / rate as f64).min(1.);
-    let radius = (32. / scale).ceil() as isize;
-    let mut phases = std::collections::HashMap::new();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let center = (i * rate / RATE) as isize;
-        let phase = i * rate % RATE;
-        let taps = phases.entry(phase).or_insert_with(|| {
-            let mut weights: Vec<f32> = (1 - radius..=radius)
-                .map(|j| {
-                    let offset = j as f64 - phase as f64 / RATE as f64;
-                    let angle = PI * offset / radius as f64;
-                    let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2. * angle).cos();
-                    let x = PI * offset * scale * 0.95;
-                    (window * if x == 0. { 1. } else { x.sin() / x }) as f32
-                })
-                .collect();
-            let sum = weights.iter().sum::<f32>();
-            for w in &mut weights {
-                *w /= sum;
-            }
-            weights
-        });
-        let start = center + 1 - radius;
-        let lo = start.max(0) as usize;
-        let hi = samples.len().min((center + radius + 1) as usize);
-        let skip = (lo as isize - start) as usize;
-        out.push(
-            samples[lo..hi]
-                .iter()
-                .zip(&taps[skip..])
-                .map(|(x, w)| x * w)
-                .sum(),
-        );
-    }
-    Ok(out)
 }
 
 /// Return ordered, non-overlapping sample ranges of speech at 16 kHz.
@@ -242,23 +189,6 @@ mod tests {
         writer.finalize()?;
         bytes.set_position(0);
         assert_eq!(read(hound::WavReader::new(bytes)?)?, [-0.5]);
-        Ok(())
-    }
-    #[test]
-    fn anti_alias() -> Result<()> {
-        for (freq, expected) in [(1000., 1.), (12000., 0.)] {
-            let src: Vec<_> = (0..4800)
-                .map(|i| (2. * PI * i as f64 * freq / 48000.).sin() as f32)
-                .collect();
-            let y = resample(&src, 48000)?;
-            assert_eq!(y.len(), 1600);
-            let peak = y[100..1500].iter().map(|x| x.abs()).fold(0f32, f32::max);
-            assert!((peak - expected).abs() < 0.001);
-        }
-        assert_eq!(resample(&[1.; 441], 44100)?.len(), 160);
-        assert_eq!(resample(&[1.; 800], 8000)?.len(), 1600);
-        assert!(resample(&[], 16000).is_err());
-        assert!(resample(&[f32::NAN], 16000).is_err());
         Ok(())
     }
     #[test]
