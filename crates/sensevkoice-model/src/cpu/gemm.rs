@@ -4,11 +4,13 @@ use rayon::prelude::*;
 
 const N: usize = 16;
 const SLAB: usize = 2048;
+const FFN: usize = 2048;
 
 pub(super) struct Projection {
     k: usize,
     n: usize,
     panels: Vec<f32>,
+    padding: usize,
     bias: Vec<f32>,
 }
 
@@ -18,12 +20,15 @@ impl Projection {
         assert_eq!(weights.len(), n * k);
         let padded = n.next_multiple_of(N);
         bias.resize(padded, 0.);
-        let mut panels = vec![0.; k * padded];
+        let mut panels = vec![0f32; k * padded + N - 1];
+        // Each K step reads a whole cache line. Alignment matters especially
+        // for the non-contiguous reads of the sparse FFN down projection.
+        let padding = panels.as_ptr().align_offset(64);
         // Revisit at most 32 input rows at a time. A full-depth column
         // walk otherwise causes repeated TLB misses for the 2048-wide FFN.
         for (tile, rows) in weights.chunks(32 * n).enumerate() {
             let row0 = tile * 32;
-            for (index, panel) in panels.chunks_exact_mut(k * N).enumerate() {
+            for (index, panel) in panels[padding..].chunks_exact_mut(k * N).enumerate() {
                 let col = index * N;
                 for (row, dst) in rows
                     .chunks_exact(n)
@@ -37,7 +42,17 @@ impl Projection {
                 }
             }
         }
-        Self { k, n, panels, bias }
+        Self {
+            k,
+            n,
+            panels,
+            bias,
+            padding,
+        }
+    }
+
+    fn panels(&self) -> &[f32] {
+        &self.panels[self.padding..][..self.k * self.bias.len()]
     }
 
     pub(super) fn apply(&self, x: &[f32], y: &mut [f32], scratch: &mut Vec<f32>) {
@@ -77,6 +92,70 @@ impl Projection {
             });
         }
     }
+
+    // The second FFN projection consumes a ReLU output. All-zero input
+    // channels across a register tile can be skipped because weights are
+    // finite. Keep the original K order, bias rounding and residual add.
+    pub(super) fn add_down(&self, x: &[f32], state: &mut [f32], scratch: &mut [f32]) {
+        let m = x.len() / FFN;
+        let (packed, tmp) = scratch.split_at_mut(state.len());
+        self.down_product(x, packed, tmp);
+        state
+            .par_chunks_exact_mut(512)
+            .enumerate()
+            .for_each(|(r, row)| {
+                for (cols, panel) in row
+                    .as_chunks_mut::<N>()
+                    .0
+                    .iter_mut()
+                    .zip(packed.chunks_exact(m * N))
+                {
+                    let add = &panel[r * N..(r + 1) * N];
+                    for j in 0..N {
+                        cols[j] += add[j];
+                    }
+                }
+            });
+    }
+
+    fn down_product(&self, x: &[f32], output: &mut [f32], _tmp: &mut [f32]) {
+        let m = x.len() / FFN;
+        assert_eq!((self.k, self.n), (FFN, 512));
+        assert_eq!(x.len(), m * FFN);
+        assert_eq!(output.len(), m * 512);
+
+        // Retain the existing 12-row wide kernel on AVX-512 machines.
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && !is_x86_feature_detected!("avx512f")
+        {
+            // Reuse the spare portion of the QKV buffer. Each list starts
+            // with its length and has room for every channel, even when dense.
+            let indices = &mut bytemuck::cast_slice_mut::<f32, u16>(_tmp)
+                .as_chunks_mut::<INDEX_SIZE>()
+                .0[..m.div_ceil(AVX_ROWS)];
+            indices
+                .par_iter_mut()
+                .zip(x.par_chunks(AVX_ROWS * FFN))
+                .for_each(|(index, rows)| {
+                    // SAFETY: down_product checked AVX2 and the rows are complete.
+                    unsafe { active(rows, index) }
+                });
+            output
+                .par_chunks_exact_mut(m * N)
+                .zip(self.panels().par_chunks_exact(FFN * N))
+                .zip(self.bias.par_chunks_exact(N))
+                .for_each(|((dst, w), bias)| {
+                    // SAFETY: down_product checked ISA and shapes. active emits
+                    // only valid channel indices for each block of rows.
+                    unsafe { avx_sparse(x, w, bias, dst, FFN, indices) };
+                });
+            return;
+        }
+        self.multiply(x, 0, output);
+    }
+
     // The vocabulary projection is wider than the encoder FFN. Partition
     // it to reuse the same scratch even when requesting full logits.
     fn slab<'a>(&self, x: &[f32], start: usize, scratch: &'a mut Vec<f32>) -> &'a [f32] {
@@ -98,7 +177,7 @@ impl Projection {
             .enumerate()
             .for_each(|(j, dst)| {
                 let offset = start + j * N;
-                let w = &self.panels[offset * self.k..(offset + N) * self.k];
+                let w = &self.panels()[offset * self.k..(offset + N) * self.k];
                 let bias = &self.bias[offset..offset + N];
                 // SAFETY: select checked the ISA. x, w, bias and dst contain
                 // exactly m*k, k*N, N and m*N elements respectively.
@@ -144,10 +223,11 @@ fn scalar(x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32], k: usize) {
 // microtile repeats its last valid input row but stores only valid rows.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! microkernel {
-    ($name:ident, $isa:literal, $mr:literal, $lanes:literal,
-     $load:ident, $store:ident, $splat:ident, $add:ident, $fma:ident) => {
+    ($name:ident, $isa:literal, $mr:expr, $lanes:literal,
+     $load:ident, $store:ident, $splat:ident, $add:ident, $fma:ident $(, $indices:ident)?) => {
         #[target_feature(enable=$isa)]
-        unsafe fn $name(x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32], k: usize) {
+        unsafe fn $name(x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32], k: usize
+            $(, $indices: &[[u16; INDEX_SIZE]])?) {
             const MR: usize = $mr;
             const L: usize = $lanes;
             const NR: usize = N / L;
@@ -161,7 +241,12 @@ macro_rules! microkernel {
                     for (r, p) in a.iter_mut().enumerate() {
                         *p = x.as_ptr().add((base + r).min(m - 1) * k);
                     }
-                    for p in 0..k {
+                    let channels = 0..k;
+                    $(
+                        let list = &$indices[base / MR];
+                        let channels = channels.take(list[0] as usize).map(|i| list[i + 1] as usize);
+                    )?
+                    for p in channels {
                         let mut b = [$splat(0.); NR];
                         for (j, v) in b.iter_mut().enumerate() {
                             *v = $load(w.as_ptr().add(p * N + j * L));
@@ -188,16 +273,60 @@ macro_rules! microkernel {
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
+const AVX_ROWS: usize = 6;
+#[cfg(target_arch = "x86_64")]
+const INDEX_SIZE: usize = FFN + 1;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn active(x: &[f32], index: &mut [u16; INDEX_SIZE]) {
+    let rows = x.as_chunks::<FFN>().0;
+    let a: [_; AVX_ROWS] = std::array::from_fn(|i| rows[i.min(rows.len() - 1)].as_ptr());
+    let mut len = 0;
+    for p in (0..FFN).step_by(8) {
+        let mut nonzero = _mm256_setzero_ps();
+        for row in &a {
+            // SAFETY: p + 8 <= FFN even in the final vector.
+            nonzero = _mm256_or_ps(nonzero, unsafe { _mm256_loadu_ps(row.add(p)) });
+        }
+        // Ignore either sign of zero. Compare bits so a subnormal
+        // activation still counts as nonzero even with DAZ enabled.
+        let magnitude = _mm256_slli_epi32::<1>(_mm256_castps_si256(nonzero));
+        let zero = _mm256_cmpeq_epi32(magnitude, _mm256_setzero_si256());
+        let mut bits = _mm256_movemask_ps(_mm256_castsi256_ps(zero)) as u32 ^ 0xff;
+        while bits != 0 {
+            len += 1;
+            index[len] = (p + bits.trailing_zeros() as usize) as u16;
+            bits &= bits - 1;
+        }
+    }
+    index[0] = len as u16;
+}
+
+#[cfg(target_arch = "x86_64")]
 microkernel!(
     avx,
     "avx2,fma",
-    6,
+    AVX_ROWS,
     8,
     _mm256_loadu_ps,
     _mm256_storeu_ps,
     _mm256_set1_ps,
     _mm256_add_ps,
     _mm256_fmadd_ps
+);
+#[cfg(target_arch = "x86_64")]
+microkernel!(
+    avx_sparse,
+    "avx2,fma",
+    AVX_ROWS,
+    8,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_set1_ps,
+    _mm256_add_ps,
+    _mm256_fmadd_ps,
+    indices
 );
 #[cfg(target_arch = "x86_64")]
 microkernel!(
@@ -404,6 +533,57 @@ mod tests {
                 assert_eq!(ids[r], top);
             }
         }
+    }
+
+    #[test]
+    fn ffn_down_matches_dense_with_residual() {
+        let sample = |i: usize| ((i * 173 % 257) as f32 - 128.) / 123.;
+        let weights: Vec<_> = (0..FFN * 512).map(sample).collect();
+        let proj = Projection::pack(FFN, &weights, (0..512).map(sample).collect());
+        assert_eq!(proj.panels().as_ptr().align_offset(64), 0);
+        let mut scratch = vec![f32::NAN; 19 * FFN];
+        // An empty tile, a full tile, distinct nonzeros in every row, and
+        // a partial final tile. Reuse the workspace at several lengths.
+        for m in [19, 1, 12, 5] {
+            let mut x = vec![-0.; m * FFN];
+            for (i, row) in x.as_chunks_mut::<FFN>().0.iter_mut().enumerate() {
+                match i {
+                    0..=5 => {}
+                    6..=11 => row.fill(0.123),
+                    _ => {
+                        row[0] = 0.75;
+                        row[FFN - 1] = 0.03;
+                        row[i * 93] = 0.95;
+                        row[i * 93 + 1] = 0.1;
+                    }
+                }
+            }
+            let mut dense = vec![0.; m * 512];
+            proj.apply(&x, &mut dense, &mut Vec::new());
+            let mut state: Vec<_> = (0..m * 512).map(sample).collect();
+            for (v, &residual) in dense.iter_mut().zip(&state) {
+                *v += residual;
+            }
+            proj.add_down(&x, &mut state, &mut scratch[..m * FFN]);
+            assert_eq!(state, dense);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn active_channels_keep_subnormals_and_ignore_signed_zero() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut x = vec![-0.; 3 * FFN];
+        x[FFN - 1] = 1.;
+        x[FFN + 1] = f32::from_bits(1);
+        x[2 * FFN] = 2.;
+        x[2 * FFN + 1] = f32::from_bits(2);
+        let mut index = [0; INDEX_SIZE];
+        // SAFETY: AVX2 was detected and the tile has three complete rows.
+        unsafe { active(&x, &mut index) };
+        assert_eq!(index[..4], [3, 0, 1, (FFN - 1) as u16]);
     }
 
     #[test]

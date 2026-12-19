@@ -21,14 +21,16 @@ impl Norm {
         let n = self.scale.len();
         out.par_chunks_exact_mut(n)
             .zip(x.par_chunks_exact(n))
-            .for_each(|(y, row)| {
-                let mean = row.iter().sum::<f32>() / n as f32;
-                let variance = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
-                let factor = (variance + 1e-5).sqrt().recip();
-                for i in 0..n {
-                    y[i] = (row[i] - mean) * factor * self.scale[i] + self.bias[i];
-                }
-            });
+            .for_each(|(y, row)| self.apply_row(row, y));
+    }
+    fn apply_row(&self, row: &[f32], y: &mut [f32]) {
+        let n = self.scale.len();
+        let mean = row.iter().sum::<f32>() / n as f32;
+        let variance = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
+        let factor = (variance + 1e-5).sqrt().recip();
+        for i in 0..n {
+            y[i] = (row[i] - mean) * factor * self.scale[i] + self.bias[i];
+        }
     }
 }
 struct Block {
@@ -209,17 +211,20 @@ impl Encoder {
                 f(&format!("attention{i}"), context)?;
                 f(&format!("fsmn{i}"), &norm[..n])?;
             }
-            for j in 0..n {
-                let sum = context[j] + norm[j];
-                state[j] = if i == 0 { sum } else { state[j] + sum };
-            }
-            b.norm2.apply(state, &mut norm[..n]);
+            state
+                .par_chunks_exact_mut(512)
+                .zip(norm[..n].par_chunks_exact_mut(512))
+                .zip(context.par_chunks_exact(512))
+                .for_each(|((row, mem), attention)| {
+                    for j in 0..512 {
+                        let sum = attention[j] + mem[j];
+                        row[j] = if i == 0 { sum } else { row[j] + sum };
+                    }
+                    b.norm2.apply_row(row, mem);
+                });
             let intermediate = &mut intermediate[..t * 2048];
             b.up.apply_with::<true>(&norm[..n], intermediate, qkv);
-            b.down.apply(intermediate, context, qkv);
-            for j in 0..n {
-                state[j] += context[j];
-            }
+            b.down.add_down(intermediate, state, qkv);
             if let Some(f) = trace.as_mut() {
                 f(&format!("layer{i}"), state)?;
             }
