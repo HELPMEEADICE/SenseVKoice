@@ -63,6 +63,8 @@ Rust 中用 `let mut stream = recognizer.stream(800)?;` 创建会话，按任意
 
 NVIDIA 识别器释放时会在用户本地缓存目录保存 Vulkan 驱动的计算管线缓存，供下次启动时复用。可将 `SVK_PIPELINE_CACHE_DIR` 设为 `off` 关闭持久化，或指定仅当前用户可写的绝对路径。详见[启动与缓存说明](crates/sensevkoice-model/src/vulkan/README.md#nvidia-startup)。
 
+如果 Intel 核显 FP16 连续推理很快，但间隔约 300 毫秒后明显变慢，可在创建常驻识别器前设置 `$env:SVK_INTEL_KEEP_ALIVE_MS='350'`。该选项默认关闭。开启后，每次预测成功都会重新计时，等待下一次请求时定期清零独立的 2 MiB GPU 缓冲区，以减少降频造成的长尾。这会增加耗电和 GPU 占用。可设 11–1000 毫秒，设为 `0` 后重新创建识别器即可关闭。详见[使用条件和开销](crates/sensevkoice-model/src/vulkan/README.md#intel-request-gaps)。
+
 普通转写的 JSON 中，`resident: true` 表示编码器至 CTC 归约的中间结果留在 GPU，每段只读回最终帧 ID。`subgroup_fp16: true` 表示使用 Intel 子组半精度投影。若需要降低累加误差，在构建识别器前设置 `$env:SVK_WIDE_ACCUM='1'`，仍保留半精度权重和设备端 CTC。用 `Remove-Item Env:SVK_WIDE_ACCUM` 恢复默认。
 
 ## 集成和验收

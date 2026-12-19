@@ -6,12 +6,21 @@ shader and specialization across recordings.
 
 ## NVIDIA startup
 
-On supported NVIDIA devices, a cache miss starts up to two scoped workers
-to compile common kernels while the calling thread uploads the checkpoint.
-The workers share the driver's internally synchronized Vulkan pipeline
-cache and join before model creation returns. Once the first input length
-is known, FP32 wide projections can compile alongside the matching
-attention bucket. The normal dispatch path retries missing pipelines.
+The recognizer opens Vulkan while a scoped reader validates and pads the
+large CTC weight. A fallback to FP32 discards the speculative FP16 read
+and uses the full checkpoint. The CTC upload runs first, releasing that
+CPU buffer before the layer loop. On NVIDIA's optimized path two alternating
+32 MiB regions of the original staging allocation overlap uploads with
+reading and validating the next weights. Transfers spanning both regions
+use the full arena synchronously. The last batch completes before inference.
+
+On supported NVIDIA devices a cache miss starts two to six scoped compiler
+threads, depending on CPU availability. Workers share the driver's internally
+synchronized Vulkan pipeline cache. Common kernels take priority. With at
+least four workers, spare capacity during upload can cover additional tile
+sizes and attention buckets. No worker takes an optional job after it sees
+upload completion. All workers join before model creation returns. At the
+first input, missing FP32 wide projections can compile alongside attention.
 With a restored driver cache, pipelines are created on demand.
 
 When the recognizer is released, the runtime saves changed driver cache
@@ -29,6 +38,29 @@ An absolute `SVK_PIPELINE_CACHE_DIR` replaces the full directory path.
 Set it to `off` to disable disk caching. `SVK_PORTABLE=1` skips both the
 NVIDIA cache and its startup workers. The Vulkan driver may maintain
 its own independent cache.
+
+## Intel request gaps
+
+On an integrated Intel device using the FP16 subgroup path, set
+`SVK_INTEL_KEEP_ALIVE_MS` before model creation to request a bounded
+activity window. Use `350` for requests that typically arrive after a
+300 ms gap. Values outside 11 through 1000 milliseconds, an unset variable
+or invalid text disable it. Portable kernels, wide accumulation, FP32,
+discrete devices and CPU sessions skip this feature.
+
+After a successful ID prediction, a worker waits roughly 10 ms between
+attempts to clear a private 2 MiB device buffer. Timer granularity and
+GPU load affect the actual interval. Each clear uses the existing queue
+and fence under the same model lock as inference. The worker skips busy
+sessions and stops submitting when the window expires. It sleeps until
+the next prediction and exits when the model is dropped. No activity is
+scheduled on model load alone. No audio or model tensors enter the transfer.
+
+This consumes additional power and GPU time during request gaps. Use it
+only for latency-sensitive resident sessions after measuring on the target
+device. It cannot prevent delays from competing GPU users. The default
+keeps the queue idle. The process leaves system power and priority settings
+unchanged.
 
 ## Regenerate the offline modules
 
