@@ -1,9 +1,34 @@
 # Vulkan kernel development
 
 The CLI loads the system Vulkan loader at runtime. Cargo embeds the committed
-`spv/*.spv` modules directly. Drivers create compute pipelines on the first
-recording for each shader variant and specialization. Subsequent recordings
-reuse those pipelines within the same model instance.
+`spv/*.spv` modules directly. Each model reuses its compute pipelines by
+shader and specialization across recordings.
+
+## NVIDIA startup
+
+On supported NVIDIA devices, a cache miss starts up to two scoped workers
+to compile common kernels while the calling thread uploads the checkpoint.
+The workers share the driver's internally synchronized Vulkan pipeline
+cache and join before model creation returns. Once the first input length
+is known, FP32 wide projections can compile alongside the matching
+attention bucket. The normal dispatch path retries missing pipelines.
+With a restored driver cache, pipelines are created on demand.
+
+When the recognizer is released, the runtime saves changed driver cache
+data under `sensevkoice/vulkan` in `%LOCALAPPDATA%` on Windows or
+`$XDG_CACHE_HOME` (default `~/.cache`) elsewhere. Files are separated by
+device, driver version, architecture and precision. Each file contains
+opaque driver output and a checksum. The application never writes audio,
+checkpoint tensors or transcripts to these files. It checks size, checksum,
+header version, device identity and pipeline cache UUID before reuse.
+The checksum detects accidental corruption. Use only a trusted, private
+directory. Invalid or inaccessible files are treated as misses. Deleting
+the cache while the app is closed is safe.
+
+An absolute `SVK_PIPELINE_CACHE_DIR` replaces the full directory path.
+Set it to `off` to disable disk caching. `SVK_PORTABLE=1` skips both the
+NVIDIA cache and its startup workers. The Vulkan driver may maintain
+its own independent cache.
 
 ## Regenerate the offline modules
 

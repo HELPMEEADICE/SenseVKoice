@@ -61,6 +61,8 @@ Rust 中用 `let mut stream = recognizer.stream(800)?;` 创建会话，按任意
 
 普通构建无需安装着色器编译器。修改 GLSL 后，请按[架构与开发说明](docs/ARCHITECTURE.md)重新生成并验证 SPIR-V。
 
+NVIDIA 识别器释放时会在用户本地缓存目录保存 Vulkan 驱动的计算管线缓存，供下次启动时复用。可将 `SVK_PIPELINE_CACHE_DIR` 设为 `off` 关闭持久化，或指定仅当前用户可写的绝对路径。详见[启动与缓存说明](crates/sensevkoice-model/src/vulkan/README.md#nvidia-startup)。
+
 普通转写的 JSON 中，`resident: true` 表示编码器至 CTC 归约的中间结果留在 GPU，每段只读回最终帧 ID。`subgroup_fp16: true` 表示使用 Intel 子组半精度投影。若需要降低累加误差，在构建识别器前设置 `$env:SVK_WIDE_ACCUM='1'`，仍保留半精度权重和设备端 CTC。用 `Remove-Item Env:SVK_WIDE_ACCUM` 恢复默认。
 
 ## 集成和验收

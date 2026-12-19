@@ -10,6 +10,8 @@ The JSON field `encoder` is `native` for CPU and `spirv` for Vulkan. With `resid
 
 The default download includes packed weights for faster mixed-precision loading. Keep the FP32 file for CPU fallback. If you replace the weights yourself, remove the old packed copy and regenerate it with `python tools/pack/pack.py models/sensevoice-small`. See [packing and hashes](docs/performance/NVIDIA.md).
 
+On NVIDIA, the recognizer saves the Vulkan driver's pipeline cache in the user's local cache directory on shutdown. This can speed up the first prediction in a new process. Set `SVK_PIPELINE_CACHE_DIR=off` to disable persistence or specify an absolute directory writable only by the current user. See [pipeline cache behavior](crates/sensevkoice-model/src/vulkan/README.md#nvidia-startup).
+
 ## Build and prepare weights
 
 Use recent stable Rust with a native linker. A Vulkan driver is needed for GPU execution. On Windows use Visual Studio C++ Build Tools with Rust MSVC, or a matching MinGW-w64 toolchain. This checkout was exercised with MSYS2 UCRT64. Build from the repository root.
