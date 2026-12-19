@@ -834,7 +834,7 @@ fn nvidia_sparse_down_matches_dense() -> Result<()> {
         for t in [2u32, 3, 17, 87, 171] {
             let rows = t as usize;
             let mut wide = vec![0f32; rows * 2048];
-            for (i, row) in wide.chunks_exact_mut(2048).enumerate() {
+            for (i, row) in wide.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
                 let n = [0, 1, 15, 16, 17, 2048, 123, 0][(i / 2) % 8];
                 row[0] = -0.;
                 for j in (i % 2..n).step_by(2) {
@@ -890,9 +890,14 @@ fn nvidia_sparse_down_matches_dense() -> Result<()> {
                 .copied()
                 .map(u32::from_le_bytes)
                 .collect::<Vec<_>>();
-            for (pair, list) in wide.chunks(4096).zip(words.chunks_exact(2052)) {
+            for (pair, list) in wide.chunks(4096).zip(words.as_chunks::<2052>().0) {
                 let channels: Vec<_> = (0..2048u32)
-                    .filter(|&k| pair.chunks_exact(2048).any(|r| r[k as usize] != 0.))
+                    .filter(|&k| {
+                        pair.as_chunks::<2048>()
+                            .0
+                            .iter()
+                            .any(|r| r[k as usize] != 0.)
+                    })
                     .collect();
                 assert_eq!(list[0] as usize, channels.len());
                 assert_eq!(&list[4..4 + channels.len()], channels);
