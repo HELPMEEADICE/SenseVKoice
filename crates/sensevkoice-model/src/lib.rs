@@ -237,19 +237,25 @@ impl Model {
         precision: Precision,
         int8: bool,
     ) -> Result<(Self, Arc<Gpu>)> {
-        std::thread::scope(|scope| {
+        let (gpu, pending) = std::thread::scope(|scope| {
             let pending = std::thread::Builder::new()
                 .spawn_scoped(scope, || vulkan::Checkpoint::open(dir, precision));
-            let gpu = sensevkoice_backend::open(device, precision)?;
-            let checkpoint = match pending {
-                Ok(worker) if gpu.precision == precision => worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("checkpoint reader panicked"))??,
-                _ => vulkan::Checkpoint::open(dir, gpu.precision)?,
-            };
-            let model = Self::from_checkpoint(checkpoint, gpu.clone(), int8)?;
-            Ok((model, gpu))
-        })
+            let gpu = sensevkoice_backend::open(device, precision);
+            (gpu, pending.map(|worker| worker.join()))
+        });
+        let gpu = gpu?;
+        // Discard speculative data (including any read error) before
+        // opening a different file for a device without half support.
+        let model = if let Ok(result) = pending
+            && gpu.precision == precision
+        {
+            let checkpoint =
+                result.map_err(|_| anyhow::anyhow!("checkpoint reader panicked"))??;
+            Self::from_checkpoint(checkpoint, gpu.clone(), int8)?
+        } else {
+            Self::load_vulkan(dir, gpu.clone(), int8)?
+        };
+        Ok((model, gpu))
     }
     pub fn load_vulkan(dir: &Path, gpu: Arc<Gpu>, int8: bool) -> Result<Self> {
         let checkpoint = vulkan::Checkpoint::open(dir, gpu.precision)?;

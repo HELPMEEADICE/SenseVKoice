@@ -228,9 +228,9 @@ fn fp32_trace_and_recording_reuse() -> Result<()> {
     let index = std::env::var("SVK_TEST_GPU")
         .unwrap_or_else(|_| "0".to_owned())
         .parse()?;
-    let gpu = sensevkoice_backend::open(&Device::Vulkan(index), Precision::Fp32)?;
+    let (model, gpu) = Model::open_vulkan(dir, &Device::Vulkan(index), Precision::Fp32, false)?;
     let timestamps = gpu.timestamp_bits > 0;
-    let model = Model::load_vulkan(dir, gpu, false)?;
+    drop(gpu);
     let first = predict(&model, &x)?;
     let collapse = |mut ids: Vec<usize>| {
         ids.dedup();
